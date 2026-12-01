@@ -21816,6 +21816,716 @@
                 if (!document.hidden) window.flushAntreanPresensiTertunda(false).catch(() => {});
             });
         })();
+
+        // =========================================================================
+        // MODUL ADITIF: HEMAT EGRESS SUPABASE (QUERY PROJECTION, CACHE TTL 7 MENIT,
+        // KOMPRESI SELFIE 700px/0.65 + cacheControl 31536000, LAZY FOTO & ANTI-LOOP)
+        // =========================================================================
+        (function() {
+            const RIWAYAT_PRESENSI_LIST_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang,nama_lokasi_absen,status_validasi_lokasi,alasan_presensi";
+            const JURNAL_HARIAN_LIST_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_kegiatan,uraian_kegiatan,kendala,status_validasi";
+            const EGRESS_CACHE_TTL_MS = 7 * 60 * 1000; // TTL 7 menit (hemat egress)
+
+            window._egressMemCache = window._egressMemCache || {};
+            window._endpointErrorCooldownMap = window._endpointErrorCooldownMap || {};
+            window._egressBypassCache = false;
+            window._egressPresensiOffset = 0;
+            window._egressJurnalOffset = 0;
+
+            // 1. Helper Cache Memori + sessionStorage (TTL 5-10 Menit)
+            window.egressCacheGet = function(key, ttlMs = EGRESS_CACHE_TTL_MS) {
+                if (window._egressBypassCache) return null;
+                try {
+                    const now = Date.now();
+                    const mem = window._egressMemCache[key];
+                    if (mem && (now - mem.ts) < ttlMs) return mem.val;
+                    const raw = sessionStorage.getItem("SIP_EGRESS_" + key);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && (now - parsed.ts) < ttlMs) {
+                            window._egressMemCache[key] = parsed;
+                            return parsed.val;
+                        }
+                    }
+                } catch (e) {}
+                return null;
+            };
+
+            window.egressCacheSet = function(key, val) {
+                try {
+                    const entry = { ts: Date.now(), val: val };
+                    window._egressMemCache[key] = entry;
+                    const serialized = JSON.stringify(entry);
+                    if (serialized.length < 350000) {
+                        sessionStorage.setItem("SIP_EGRESS_" + key, serialized);
+                    }
+                } catch (e) {}
+            };
+
+            window.egressCacheClear = function(prefix = "") {
+                try {
+                    Object.keys(window._egressMemCache).forEach(k => {
+                        if (!prefix || k.startsWith(prefix)) delete window._egressMemCache[k];
+                    });
+                    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                        const sk = sessionStorage.key(i);
+                        if (sk && sk.startsWith("SIP_EGRESS_" + prefix)) {
+                            sessionStorage.removeItem(sk);
+                        }
+                    }
+                } catch (e) {}
+            };
+
+            // 2. Pencegahan Loop Saat Request Gagal (net::ERR_... / Offline)
+            window.isEndpointInErrorCooldown = function(epKey) {
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+                const until = window._endpointErrorCooldownMap[epKey] || 0;
+                return Date.now() < until;
+            };
+
+            window.markEndpointErrorCooldown = function(epKey, cooldownMs = 90000) {
+                window._endpointErrorCooldownMap[epKey] = Date.now() + cooldownMs;
+            };
+
+            // Helper: Ubah select=* pada query REST riwayat_presensi & jurnal_harian menjadi kolom spesifik saja
+            const sanitizeSelectQueryPath = (queryPath) => {
+                let q = String(queryPath || "");
+                if (q.startsWith("riwayat_presensi?")) {
+                    if (q.includes("select=*")) {
+                        q = q.replace("select=*", `select=${RIWAYAT_PRESENSI_LIST_COLS}`);
+                    } else if (!q.includes("select=")) {
+                        q += `&select=${RIWAYAT_PRESENSI_LIST_COLS}`;
+                    }
+                } else if (q.startsWith("jurnal_harian?")) {
+                    if (q.includes("select=*")) {
+                        q = q.replace("select=*", `select=${JURNAL_HARIAN_LIST_COLS}`);
+                    } else if (!q.includes("select=")) {
+                        q += `&select=${JURNAL_HARIAN_LIST_COLS}`;
+                    }
+                }
+                return q;
+            };
+
+            // 3. Bungkus directRestGetQuery & directRestFetchRow:
+            //    - Proyeksi kolom spesifik (hapus select=*)
+            //    - Cache memori + sessionStorage (TTL 7 menit)
+            //    - Error cooldown 90 detik jika terjadi net::ERR_... agar tidak loop
+            const origDirectRestGetQuery = window.directRestGetQuery;
+            if (typeof origDirectRestGetQuery === 'function') {
+                window.directRestGetQuery = async function(queryPath) {
+                    const cleanPath = sanitizeSelectQueryPath(queryPath);
+                    const epKey = "get_" + cleanPath.split("?")[0];
+                    const cacheKey = "q_" + cleanPath;
+
+                    const cached = window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS);
+                    if (cached !== null) return cached;
+
+                    if (window.isEndpointInErrorCooldown(epKey)) return null;
+
+                    try {
+                        const res = await origDirectRestGetQuery.call(this, cleanPath);
+                        if (res !== null && res !== undefined) {
+                            window.egressCacheSet(cacheKey, res);
+                            return res;
+                        }
+                        window.markEndpointErrorCooldown(epKey, 60000);
+                        return null;
+                    } catch (e) {
+                        window.markEndpointErrorCooldown(epKey, 90000);
+                        return null;
+                    }
+                };
+            }
+
+            const origDirectRestFetchRow = window.directRestFetchRow;
+            if (typeof origDirectRestFetchRow === 'function') {
+                window.directRestFetchRow = async function(tableName, idColumn, idValue) {
+                    const epKey = `row_${tableName}_${idValue}`;
+                    const cacheKey = `r_${tableName}_${idColumn}_${idValue}`;
+
+                    const cached = window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS);
+                    if (cached !== null) return cached;
+
+                    if (window.isEndpointInErrorCooldown(epKey)) return null;
+
+                    try {
+                        const res = await origDirectRestFetchRow.call(this, tableName, idColumn, idValue);
+                        if (res !== null && res !== undefined) {
+                            window.egressCacheSet(cacheKey, res);
+                            return res;
+                        }
+                        return null;
+                    } catch (e) {
+                        window.markEndpointErrorCooldown(epKey, 90000);
+                        return null;
+                    }
+                };
+            }
+
+            // 4. Paginasi Hemat Egress (.range + kolom spesifik, bukan select('*'))
+            window.fetchPaginatedSupabaseRange = async function(tableName, orderCol, page = 1, pageSize = 25) {
+                const safePage = Math.max(1, parseInt(page, 10) || 1);
+                const from = (safePage - 1) * pageSize;
+                const to = from + pageSize - 1;
+                const selectCols = tableName === 'riwayat_presensi'
+                    ? RIWAYAT_PRESENSI_LIST_COLS
+                    : (tableName === 'jurnal_harian' ? JURNAL_HARIAN_LIST_COLS : 'id');
+                const cacheKey = `pg_${tableName}_${safePage}_${pageSize}`;
+                const cached = window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS);
+                if (cached) return cached;
+                if (window.isEndpointInErrorCooldown(`pg_${tableName}`)) return { rows: [], totalCount: 0, from, to };
+
+                if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                    window.inisialisasiSupabaseClient();
+                }
+                if (window.supabaseClient) {
+                    try {
+                        const { data, count, error } = await window.supabaseClient
+                            .from(tableName)
+                            .select(selectCols, { count: 'exact' })
+                            .order(orderCol, { ascending: false })
+                            .range(from, to);
+                        if (!error && Array.isArray(data)) {
+                            const out = { rows: data, totalCount: count || data.length, from, to };
+                            window.egressCacheSet(cacheKey, out);
+                            return out;
+                        }
+                    } catch (e) {
+                        window.markEndpointErrorCooldown(`pg_${tableName}`, 90000);
+                    }
+                }
+                return { rows: [], totalCount: 0, from, to };
+            };
+
+            // 5. Hemat Egress pada tarikDataDariCloud:
+            //    - Muatan awal hanya tanggal aktif hari ini + limit 25 (bukan 180 + semua master log berulang)
+            //    - Hasil disimpan di cache TTL 7 menit; hanya refresh penuh saat forceApply=true / tombol Refresh ditekan
+            window.tarikDataDariCloud = async function(silent = true, forceApply = false) {
+                const creds = typeof window.getSupabaseCredentials === 'function' ? window.getSupabaseCredentials() : null;
+                if (!creds || !creds.url || !creds.key) {
+                    if (!silent) window.showModalInfo("Koneksi Belum Terhubung ❌", "Cek konfigurasi URL & Key di menu Database Cloud.");
+                    return false;
+                }
+
+                const nowMs = Date.now();
+                if (window.isSavingToCloud) return false;
+                if (silent && !forceApply && (nowMs < (window.cloudSyncPausedUntil || 0) || (nowMs - (window.lastLocalWriteTimestamp || 0) < 60000))) {
+                    return false;
+                }
+                if (silent && !forceApply && window.egressCacheGet("cloud_initial_sync_ok", EGRESS_CACHE_TTL_MS)) {
+                    return true;
+                }
+                if (window.isEndpointInErrorCooldown("tarik_cloud_main")) return false;
+
+                const prevBypass = window._egressBypassCache;
+                if (forceApply || !silent) {
+                    window._egressBypassCache = true;
+                    window.egressCacheClear();
+                }
+
+                try {
+                    const todayStr = window.getTodayLocalWitaStr();
+                    const eqDate = encodeURIComponent(todayStr);
+
+                    // Tarik 1 sumber master utama (app_state) + data tanggal hari ini saja (limit=25) dengan kolom spesifik
+                    const [rowState, rowMasterOto, rowBanner, rowGpsLocked, rowsSqlAbs, rowsSqlJur] = await Promise.all([
+                        window.directRestFetchRow('app_state', 'id', 1).catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', 'master_alokasi_otoritatif').catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', 'banners_master').catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', 'gps_locked_siswa_map').catch(() => null),
+                        window.directRestGetQuery(`riwayat_presensi?select=${RIWAYAT_PRESENSI_LIST_COLS}&tanggal_siklus=eq.${eqDate}&order=waktu_masuk.desc&limit=25`).catch(() => null),
+                        window.directRestGetQuery(`jurnal_harian?select=${JURNAL_HARIAN_LIST_COLS}&tanggal_kegiatan=eq.${eqDate}&order=tanggal_kegiatan.desc&limit=25`).catch(() => null)
+                    ]);
+
+                    let cloudPayload = (rowState && rowState.payload) ? Object.assign({}, rowState.payload) : null;
+                    if (!cloudPayload) {
+                        const rowCloudFallback = await window.directRestFetchRow('app_cloud_db', 'id', 'master').catch(() => null);
+                        if (rowCloudFallback && rowCloudFallback.payload) {
+                            cloudPayload = Object.assign({}, rowCloudFallback.payload);
+                        }
+                    }
+                    if (!cloudPayload) cloudPayload = {};
+
+                    if (rowMasterOto && rowMasterOto.payload && typeof rowMasterOto.payload === 'object') {
+                        const oto = rowMasterOto.payload;
+                        if (Array.isArray(oto.siswa) && oto.siswa.length > 0) cloudPayload.siswa = oto.siswa;
+                        if (Array.isArray(oto.guru) && oto.guru.length > 0) cloudPayload.guru = oto.guru;
+                        if (Array.isArray(oto.industri) && oto.industri.length > 0) cloudPayload.industri = oto.industri;
+                        if (Array.isArray(oto.penempatan)) cloudPayload.penempatan = oto.penempatan;
+                        if (Array.isArray(oto.penugasanMonitoring)) cloudPayload.penugasanMonitoring = oto.penugasanMonitoring;
+                        if (Array.isArray(oto.registeredUsers) && oto.registeredUsers.length > 0) cloudPayload.registeredUsers = oto.registeredUsers;
+                    }
+
+                    if (rowBanner && rowBanner.payload && Array.isArray(rowBanner.payload.bannerSliderImages) && rowBanner.payload.bannerSliderImages.length > 0) {
+                        cloudPayload.bannerSliderImages = rowBanner.payload.bannerSliderImages;
+                        cloudPayload.customBannerUpdatedAt = Number(rowBanner.payload.updatedAt || Date.now());
+                    }
+
+                    if (rowGpsLocked && rowGpsLocked.payload && rowGpsLocked.payload.gpsLockedMap) {
+                        window.cloudState.gpsLockedMap = Object.assign({}, rowGpsLocked.payload.gpsLockedMap, window.cloudState.gpsLockedMap || {});
+                    }
+
+                    if (Array.isArray(rowsSqlAbs) && rowsSqlAbs.length > 0) {
+                        const convAbs = window.konversiBarisRiwayatPresensiKeAbsensi(rowsSqlAbs);
+                        const alignedAbs = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
+                            ? window.selaraskanNamaRecordPresensiDenganMaster(convAbs)
+                            : convAbs;
+                        cloudPayload.absensi = window.mergeUniqueArrayById(
+                            alignedAbs,
+                            cloudPayload.absensi || [],
+                            (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                        );
+                    }
+
+                    if (Array.isArray(rowsSqlJur) && rowsSqlJur.length > 0) {
+                        const convJur = window.konversiBarisJurnalHarianKeJurnal(rowsSqlJur);
+                        cloudPayload.jurnal = window.mergeUniqueArrayById(
+                            convJur,
+                            cloudPayload.jurnal || [],
+                            (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                        );
+                    }
+
+                    if (Object.keys(cloudPayload).length > 0) {
+                        window.terapkanDataRealtime(cloudPayload, forceApply || !silent);
+                        window.egressCacheSet("cloud_initial_sync_ok", true);
+                        window.isCloudConnected = true;
+                        if (!silent) {
+                            window.showModalInfo("Data Cloud Berhasil Disegarkan ✅", `Sinkronisasi hemat egress selesai untuk tanggal <b>${todayStr}</b>.`);
+                        }
+                        return true;
+                    }
+                    return false;
+                } catch (err) {
+                    window.markEndpointErrorCooldown("tarik_cloud_main", 90000);
+                    if (!silent) window.showModalInfo("Galat Tarik Data ⚠️", err?.message || "Gangguan jaringan.");
+                    return false;
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+            };
+
+            // 6. Hemat Egress untuk Penarikan Per Tanggal & Muat Lebih Banyak (+25 Baris)
+            window.tarikLengkapPresensiUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
+                if (!tgl) return 0;
+                const cacheKey = `presensi_tgl_${tgl}`;
+                if (!forceFetch && window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS)) return 0;
+                if (window.isEndpointInErrorCooldown("presensi_tgl")) return 0;
+
+                const prevCount = (window.cloudState.absensi || []).length;
+                const prevBypass = window._egressBypassCache;
+                if (forceFetch) window._egressBypassCache = true;
+                try {
+                    const eqDate = encodeURIComponent(tgl);
+                    const [sqlRows, dayBucketRow] = await Promise.all([
+                        window.directRestGetQuery(`riwayat_presensi?select=${RIWAYAT_PRESENSI_LIST_COLS}&tanggal_siklus=eq.${eqDate}&order=waktu_masuk.desc&limit=150`).catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', `absensi_day_${tgl}`).catch(() => null)
+                    ]);
+
+                    const collected = [];
+                    if (Array.isArray(sqlRows) && sqlRows.length > 0) {
+                        collected.push(...window.konversiBarisRiwayatPresensiKeAbsensi(sqlRows));
+                    }
+                    if (dayBucketRow && dayBucketRow.payload && Array.isArray(dayBucketRow.payload.absensi)) {
+                        collected.push(...dayBucketRow.payload.absensi);
+                    }
+                    if (collected.length > 0) {
+                        const aligned = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
+                            ? window.selaraskanNamaRecordPresensiDenganMaster(collected)
+                            : collected;
+                        window.cloudState.absensi = window.mergeUniqueArrayById(
+                            aligned,
+                            window.cloudState.absensi || [],
+                            (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                        );
+                    }
+                    window.egressCacheSet(cacheKey, true);
+                } catch (e) {
+                    window.markEndpointErrorCooldown("presensi_tgl", 90000);
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+                return Math.max(0, (window.cloudState.absensi || []).length - prevCount);
+            };
+
+            window.tarikLengkapJurnalUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
+                if (!tgl) return 0;
+                const cacheKey = `jurnal_tgl_${tgl}`;
+                if (!forceFetch && window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS)) return 0;
+                if (window.isEndpointInErrorCooldown("jurnal_tgl")) return 0;
+
+                const prevCount = (window.cloudState.jurnal || []).length;
+                const prevBypass = window._egressBypassCache;
+                if (forceFetch) window._egressBypassCache = true;
+                try {
+                    const eqDate = encodeURIComponent(tgl);
+                    const [sqlRows, dayBucketRow] = await Promise.all([
+                        window.directRestGetQuery(`jurnal_harian?select=${JURNAL_HARIAN_LIST_COLS}&tanggal_kegiatan=eq.${eqDate}&order=tanggal_kegiatan.desc&limit=150`).catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', `jurnal_day_${tgl}`).catch(() => null)
+                    ]);
+                    const collected = [];
+                    if (Array.isArray(sqlRows) && sqlRows.length > 0) {
+                        collected.push(...window.konversiBarisJurnalHarianKeJurnal(sqlRows));
+                    }
+                    if (dayBucketRow && dayBucketRow.payload && Array.isArray(dayBucketRow.payload.jurnal)) {
+                        collected.push(...dayBucketRow.payload.jurnal);
+                    }
+                    if (collected.length > 0) {
+                        window.cloudState.jurnal = window.mergeUniqueArrayById(
+                            collected,
+                            window.cloudState.jurnal || [],
+                            (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                        );
+                    }
+                    window.egressCacheSet(cacheKey, true);
+                } catch (e) {
+                    window.markEndpointErrorCooldown("jurnal_tgl", 90000);
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+                return Math.max(0, (window.cloudState.jurnal || []).length - prevCount);
+            };
+
+            // Tombol Refresh Manual & Muat Lebih Banyak (+25 baris) untuk Presensi & Jurnal
+            window.segarkanDataPresensiDariCloud = async function() {
+                window.egressCacheClear("presensi_");
+                window.egressCacheClear("q_riwayat_presensi");
+                const tgl = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                await window.tarikLengkapPresensiUntukTanggal(tgl, true);
+                window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+            };
+
+            window.muatLebihBanyakPresensi = async function() {
+                window._egressPresensiOffset = (window._egressPresensiOffset || 0) + 25;
+                const nextPage = Math.floor(window._egressPresensiOffset / 25) + 1;
+                const res = await window.fetchPaginatedSupabaseRange('riwayat_presensi', 'tanggal_siklus', nextPage, 25);
+                if (res && Array.isArray(res.rows) && res.rows.length > 0) {
+                    const conv = window.konversiBarisRiwayatPresensiKeAbsensi(res.rows);
+                    window.cloudState.absensi = window.mergeUniqueArrayById(
+                        conv,
+                        window.cloudState.absensi || [],
+                        (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                    );
+                    window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+                } else {
+                    window.showModalInfo("Data Sudah Lengkap ✅", "Tidak ada data presensi tambahan di server.");
+                }
+            };
+
+            window.segarkanDataJurnalDariCloud = async function() {
+                window.egressCacheClear("jurnal_");
+                window.egressCacheClear("q_jurnal_harian");
+                const tgl = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                await window.tarikLengkapJurnalUntukTanggal(tgl, true);
+                window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+            };
+
+            window.muatLebihBanyakJurnal = async function() {
+                window._egressJurnalOffset = (window._egressJurnalOffset || 0) + 25;
+                const nextPage = Math.floor(window._egressJurnalOffset / 25) + 1;
+                const res = await window.fetchPaginatedSupabaseRange('jurnal_harian', 'tanggal_kegiatan', nextPage, 25);
+                if (res && Array.isArray(res.rows) && res.rows.length > 0) {
+                    const conv = window.konversiBarisJurnalHarianKeJurnal(res.rows);
+                    window.cloudState.jurnal = window.mergeUniqueArrayById(
+                        conv,
+                        window.cloudState.jurnal || [],
+                        (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                    );
+                    window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+                } else {
+                    window.showModalInfo("Data Sudah Lengkap ✅", "Tidak ada data jurnal tambahan di server.");
+                }
+            };
+
+            // Sisipkan tombol 🔄 Refresh Manual & 📥 Muat Lebih Banyak pada halaman Rekap Presensi & Jurnal tanpa mengubah layout
+            const prevRenderRekapPresensiEgress = window.renderRekapPresensiMasukPulang;
+            if (typeof prevRenderRekapPresensiEgress === 'function') {
+                window.renderRekapPresensiMasukPulang = function() {
+                    let html = prevRenderRekapPresensiEgress.apply(this, arguments);
+                    if (typeof html === 'string') {
+                        const marker = '<!-- KONTROL PAGINASI';
+                        const idx = html.indexOf(marker);
+                        const barHemat = `
+                        <div style="margin-top:10px; display:flex; justify-content:flex-end; gap:6px; flex-wrap:wrap;">
+                            <button type="button" onclick="window.segarkanDataPresensiDariCloud()" class="btn-action btn-blue" style="padding:6px 12px; font-size:11px; font-weight:850;">🔄 Refresh Data</button>
+                            <button type="button" onclick="window.muatLebihBanyakPresensi()" class="btn-action btn-emerald" style="padding:6px 12px; font-size:11px; font-weight:850;">📥 Muat Lebih Banyak (+25)</button>
+                        </div>\n`;
+                        if (idx !== -1) {
+                            html = html.substring(0, idx) + barHemat + html.substring(idx);
+                        } else {
+                            const lastDiv = html.lastIndexOf('</div>');
+                            if (lastDiv !== -1) html = html.substring(0, lastDiv) + barHemat + html.substring(lastDiv);
+                        }
+                    }
+                    return html;
+                };
+            }
+
+            const prevRenderRekapJurnalEgress = window.renderRekapJurnalAdmin;
+            if (typeof prevRenderRekapJurnalEgress === 'function') {
+                window.renderRekapJurnalAdmin = function() {
+                    let html = prevRenderRekapJurnalEgress.apply(this, arguments);
+                    if (typeof html === 'string') {
+                        const marker = '<!-- KONTROL PAGINASI';
+                        const idx = html.indexOf(marker);
+                        const barHemat = `
+                        <div style="margin-top:10px; display:flex; justify-content:flex-end; gap:6px; flex-wrap:wrap;">
+                            <button type="button" onclick="window.segarkanDataJurnalDariCloud()" class="btn-action btn-blue" style="padding:6px 12px; font-size:11px; font-weight:850;">🔄 Refresh Data</button>
+                            <button type="button" onclick="window.muatLebihBanyakJurnal()" class="btn-action btn-emerald" style="padding:6px 12px; font-size:11px; font-weight:850;">📥 Muat Lebih Banyak (+25)</button>
+                        </div>\n`;
+                        if (idx !== -1) {
+                            html = html.substring(0, idx) + barHemat + html.substring(idx);
+                        } else {
+                            const lastDiv = html.lastIndexOf('</div>');
+                            if (lastDiv !== -1) html = html.substring(0, lastDiv) + barHemat + html.substring(lastDiv);
+                        }
+                    }
+                    return html;
+                };
+            }
+
+            // 7. Throttle query konfigurasi & status siswa dengan TTL 5-7 menit agar tidak berulang saat pindah tab
+            const wrapWithTtl = (fnName, cacheKey, ttlMs) => {
+                const orig = window[fnName];
+                if (typeof orig !== 'function') return;
+                window[fnName] = async function() {
+                    const forceArg = arguments[0] === true;
+                    if (!forceArg && window.egressCacheGet(cacheKey, ttlMs)) return false;
+                    if (window.isEndpointInErrorCooldown(cacheKey)) return false;
+                    try {
+                        const r = await orig.apply(this, arguments);
+                        window.egressCacheSet(cacheKey, true);
+                        return r;
+                    } catch (e) {
+                        window.markEndpointErrorCooldown(cacheKey, 90000);
+                        return false;
+                    }
+                };
+            };
+            wrapWithTtl("tarikIzinPulangAwalDariCloud", "cfg_izin_pulang", 5 * 60 * 1000);
+            wrapWithTtl("tarikJamGeofenceConfigDariCloud", "cfg_jam_geofence", 10 * 60 * 1000);
+            wrapWithTtl("tarikPetaStempelJurnalDariCloud", "cfg_stempel_jurnal", 7 * 60 * 1000);
+            wrapWithTtl("sinkronkanStatusHariIniSiswaAktif", "siswa_today_status", 5 * 60 * 1000);
+            wrapWithTtl("pulihkanKunciGpsDariRiwayatPresensiSiswa", "siswa_gps_lock_pull", 10 * 60 * 1000);
+
+            // 8. Kompresi Foto Selfie Sisi Klien (Max Width 700px, JPEG 0.65, Target ~60-120 KB) + cacheControl: '31536000'
+            window.kompresFotoSelfieTargetHemat = async function(dataUrl) {
+                if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image')) return dataUrl || "";
+                try {
+                    let out = await window.compressImageDataUrl(dataUrl, 700, 700, 0.65);
+                    // Target 60-120 KB (~165.000 karakter Base64); jika masih > 120 KB, turunkan kualitas bertahap
+                    const steps = [
+                        { w: 640, q: 0.58 },
+                        { w: 560, q: 0.52 },
+                        { w: 480, q: 0.45 }
+                    ];
+                    for (let i = 0; i < steps.length && out.length > 165000; i++) {
+                        out = await window.compressImageDataUrl(out, steps[i].w, steps[i].w, steps[i].q);
+                    }
+                    return out;
+                } catch (e) {
+                    return dataUrl;
+                }
+            };
+
+            window.jepretFotoSelfie = async function() {
+                const video = document.getElementById("selfieVideoElement");
+                const preview = document.getElementById("selfieCapturedPreview");
+                if (!video || !video.videoWidth) return window.showModalInfo("Kamera Belum Siap", "Silakan tunggu gambar kamera muncul atau unggah foto.");
+
+                const srcW = video.videoWidth || 700;
+                const srcH = video.videoHeight || 525;
+                const scale = srcW > 700 ? (700 / srcW) : 1;
+                const dstW = Math.round(srcW * scale);
+                const dstH = Math.round(srcH * scale);
+
+                const canvas = document.createElement("canvas");
+                canvas.width = dstW;
+                canvas.height = dstH;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(video, 0, 0, dstW, dstH);
+
+                ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+                ctx.fillRect(0, dstH - 32, dstW, 32);
+                ctx.fillStyle = "#fde047";
+                ctx.font = "bold 11px sans-serif";
+                const now = new Date();
+                ctx.fillText("SMKN 1 MARISA PKL | " + now.toLocaleDateString('id-ID') + " " + now.toLocaleTimeString('it-IT') + " WITA", 10, dstH - 12);
+
+                const rawDataUrl = canvas.toDataURL("image/jpeg", 0.65);
+                const compressedBase64 = await window.kompresFotoSelfieTargetHemat(rawDataUrl);
+                window.tempSelfieBase64 = compressedBase64;
+
+                if (preview) {
+                    preview.src = compressedBase64;
+                    preview.style.display = "block";
+                    video.style.display = "none";
+                }
+            };
+
+            window.handleUploadSelfieFallback = function(inputEl) {
+                if (inputEl.files && inputEl.files[0]) {
+                    const reader = new FileReader();
+                    reader.onload = async function(e) {
+                        const compressed = await window.kompresFotoSelfieTargetHemat(e.target.result);
+                        window.tempSelfieBase64 = compressed;
+                        const preview = document.getElementById("selfieCapturedPreview");
+                        const video = document.getElementById("selfieVideoElement");
+                        if (preview) {
+                            preview.src = compressed;
+                            preview.style.display = "block";
+                            if (video) video.style.display = "none";
+                        }
+                    };
+                    reader.readAsDataURL(inputEl.files[0]);
+                }
+            };
+
+            window.uploadFotoSelfieSuperCepat = async function(base64DataUrl, hintKey) {
+                if (!base64DataUrl || typeof base64DataUrl !== 'string') return "";
+                if (base64DataUrl.startsWith('http://') || base64DataUrl.startsWith('https://')) return base64DataUrl;
+
+                const readyDataUrl = await window.kompresFotoSelfieTargetHemat(base64DataUrl);
+                const cleanHint = String(hintKey || Date.now()).replace(/[^a-zA-Z0-9_]/g, "");
+                const imgRowId = `img_fast_${cleanHint}`;
+                try { localStorage.setItem(`SIP_PKL_IMG_${imgRowId}`, readyDataUrl); } catch (e) {}
+
+                const creds = typeof window.getSupabaseCredentials === 'function' ? window.getSupabaseCredentials() : null;
+                const baseUrl = String(creds?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, "");
+                const apiKey = String(creds?.key || DEFAULT_SUPABASE_KEY).trim();
+                const fallbackRef = `${baseUrl}/rest/v1/app_cloud_db?id=eq.${imgRowId}#cloud_img=${imgRowId}`;
+
+                try {
+                    const blob = typeof window.dataUrlToBlob === 'function' ? window.dataUrlToBlob(readyDataUrl) : null;
+                    if (blob && !window.isEndpointInErrorCooldown("storage_upload")) {
+                        const fileName = `selfie_${cleanHint}_${Date.now()}.jpg`;
+                        // Coba SDK upload dengan cacheControl: '31536000' terlebih dahulu
+                        if (window.supabaseClient) {
+                            try {
+                                const { data: upData, error } = await Promise.race([
+                                    window.supabaseClient.storage.from('foto_presensi').upload(fileName, blob, {
+                                        contentType: 'image/jpeg',
+                                        cacheControl: '31536000',
+                                        upsert: true
+                                    }),
+                                    new Promise(r => setTimeout(() => r({ error: { message: 'timeout' } }), 2500))
+                                ]);
+                                if (!error && upData) {
+                                    const { data: pubData } = window.supabaseClient.storage.from('foto_presensi').getPublicUrl(fileName);
+                                    if (pubData && pubData.publicUrl) return pubData.publicUrl;
+                                }
+                            } catch (e) {}
+                        }
+                        // Fallback REST Storage dengan header Cache-Control: max-age=31536000
+                        const controller = new AbortController();
+                        const timer = setTimeout(() => controller.abort(), 2400);
+                        const headers = {
+                            'apikey': apiKey,
+                            'Content-Type': 'image/jpeg',
+                            'Cache-Control': 'max-age=31536000',
+                            'x-upsert': 'true'
+                        };
+                        if (apiKey.startsWith('eyJ')) headers['Authorization'] = `Bearer ${apiKey}`;
+                        const resp = await fetch(`${baseUrl}/storage/v1/object/foto_presensi/${fileName}`, {
+                            method: 'POST',
+                            headers: headers,
+                            body: blob,
+                            signal: controller.signal
+                        }).catch(() => null);
+                        clearTimeout(timer);
+                        if (resp && resp.ok) {
+                            return `${baseUrl}/storage/v1/object/public/foto_presensi/${fileName}`;
+                        }
+                    }
+                } catch (e) {
+                    window.markEndpointErrorCooldown("storage_upload", 60000);
+                }
+
+                setTimeout(() => {
+                    if (typeof window.directRestUpsertRow === 'function' && !window.isEndpointInErrorCooldown("img_fallback")) {
+                        window.directRestUpsertRow('app_cloud_db', {
+                            id: imgRowId,
+                            payload: { id: imgRowId, mime: 'image/jpeg', url: readyDataUrl, createdAt: Date.now() }
+                        }, 'id').catch(() => window.markEndpointErrorCooldown("img_fallback", 60000));
+                    }
+                }, 60);
+
+                return fallbackRef;
+            };
+
+            // 9. Lazy-Load Foto: Jangan unduh thumbnail foto otomatis di Hub Presensi Digital!
+            //    Foto hanya diunduh (hanya 1 baris foto_masuk,foto_pulang) ketika baris/tombol "Lihat Foto" diklik.
+            const prevRenderHubLazy = window.renderHubPresensiDigitalSiswa;
+            if (typeof prevRenderHubLazy === 'function') {
+                window.renderHubPresensiDigitalSiswa = function() {
+                    let html = prevRenderHubLazy.apply(this, arguments);
+                    if (typeof html === 'string') {
+                        html = html
+                            .replace(/<img id="hubThumbMasukImg"[^>]*>/g, '<span style="font-size:20px; color:#0284c7;" title="Klik untuk melihat foto">📷</span>')
+                            .replace(/<img id="hubThumbPulangImg"[^>]*>/g, '<span style="font-size:20px; color:#0284c7;" title="Klik untuk melihat foto">📷</span>');
+                    }
+                    return html;
+                };
+            }
+
+            window.cariFotoPresensiSecaraMendalam = async function(namaSiswa, tipeAbsen, tanggal) {
+                const tglNorm = window.normalizeTanggalStr(tanggal);
+                const sKey = window.normalizeTextCompact(namaSiswa);
+                const tipe = (tipeAbsen && tipeAbsen.toLowerCase().includes('pulang')) ? 'Pulang' : 'Masuk';
+
+                // 1. Cek memori lokal dahulu
+                const localMatch = (window.cloudState.absensi || []).find(a =>
+                    a && window.isNameMatch(a.nama, namaSiswa) &&
+                    window.normalizeTanggalStr(a.tanggal, a.id) === tglNorm &&
+                    (a.tipe_absen || 'Masuk') === tipe &&
+                    (a.foto_url || a.foto_selfie)
+                );
+                if (localMatch) {
+                    const resolved = await window.resolveCloudImageUrl(localMatch.foto_url || localMatch.foto_selfie);
+                    if (resolved) return resolved;
+                }
+
+                // 2. Tarik ON-DEMAND hanya kolom foto_masuk,foto_pulang untuk 1 baris siswa ini saja
+                try {
+                    const rpId = `rp_${tglNorm}_${sKey}`;
+                    const rows = await window.directRestGetQuery(`riwayat_presensi?id=eq.${encodeURIComponent(rpId)}&select=foto_masuk,foto_pulang&limit=1`);
+                    if (Array.isArray(rows) && rows.length > 0) {
+                        const r = rows[0];
+                        const f = (tipe === 'Pulang') ? (r.foto_pulang || r.foto_masuk) : (r.foto_masuk || r.foto_pulang);
+                        if (f) {
+                            const resolved = await window.resolveCloudImageUrl(f);
+                            if (resolved) return resolved;
+                        }
+                    }
+                } catch (e) {}
+
+                // 3. Fallback baris atomik 1 siswa
+                try {
+                    const atomRow = await window.directRestFetchRow('app_cloud_db', 'id', `absitem_${tglNorm}_${sKey}_${tipe}`);
+                    if (atomRow && atomRow.payload && (atomRow.payload.foto_url || atomRow.payload.foto_selfie)) {
+                        const resolved = await window.resolveCloudImageUrl(atomRow.payload.foto_url || atomRow.payload.foto_selfie);
+                        if (resolved) return resolved;
+                    }
+                } catch (e) {}
+
+                return "";
+            };
+
+            // 10. Lindungi flushAntreanPresensiTertunda agar tidak loop saat error jaringan
+            const origFlushAntrean = window.flushAntreanPresensiTertunda;
+            if (typeof origFlushAntrean === 'function') {
+                window.flushAntreanPresensiTertunda = async function(showNotifIfSuccess = false) {
+                    if (!showNotifIfSuccess && window.isEndpointInErrorCooldown("flush_antrean_absen")) return;
+                    try {
+                        await origFlushAntrean.apply(this, arguments);
+                    } catch (e) {
+                        window.markEndpointErrorCooldown("flush_antrean_absen", 60000);
+                    }
+                };
+            }
+        })();
         
     </script>
 </body>
