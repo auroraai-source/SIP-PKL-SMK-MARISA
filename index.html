@@ -3456,7 +3456,7 @@
                 const ind = r.industri_id || r.industri || "-";
                 const guru = r.pembimbing_id || r.guru || "-";
 
-                if (r.waktu_masuk || r.foto_masuk) {
+                if (r.waktu_masuk || r.jam_masuk || r.foto_masuk) {
                     const convM = window.timestampToWitaDateAndTime(r.waktu_masuk);
                     out.push({
                         id: `${r.id || 'rp'}_masuk`,
@@ -3466,7 +3466,7 @@
                         industri: ind,
                         guru: guru,
                         tanggal: tgl || (convM ? convM.tanggal : window.getTodayLocalWitaStr()),
-                        jam: convM ? convM.jam : (r.jam_masuk || "08:00"),
+                        jam: r.jam_masuk || (convM ? convM.jam : "08:00"),
                         tipe_absen: "Masuk",
                         kategori_hadir: r.status_kehadiran || "Hadir di Lokasi Industri",
                         alasan_presensi: r.alasan_presensi || "",
@@ -3480,7 +3480,7 @@
                     });
                 }
 
-                if (r.waktu_pulang || r.foto_pulang) {
+                if (r.waktu_pulang || r.jam_pulang || r.foto_pulang) {
                     const convP = window.timestampToWitaDateAndTime(r.waktu_pulang);
                     out.push({
                         id: `${r.id || 'rp'}_pulang`,
@@ -3490,7 +3490,7 @@
                         industri: ind,
                         guru: guru,
                         tanggal: tgl || (convP ? convP.tanggal : window.getTodayLocalWitaStr()),
-                        jam: convP ? convP.jam : (r.jam_pulang || "16:00"),
+                        jam: r.jam_pulang || (convP ? convP.jam : "16:00"),
                         tipe_absen: "Pulang",
                         kategori_hadir: r.status_kehadiran || "Hadir di Lokasi Industri",
                         alasan_presensi: r.alasan_presensi || "",
@@ -4998,7 +4998,6 @@
                 { id: "kepsek-pembimbing", label: "Pantau Guru Pembimbing", icon: "👩‍🏫" },
                 { id: "kepsek-monitoring", label: "Pantau Guru Monitoring", icon: "🚗" },
                 { id: "dokumentasi-kegiatan", label: "Dokumentasi Kegiatan Siswa", icon: "📸" },
-                { id: "rekap-absensi", label: "Rekap Presensi Global", icon: "📈" },
                 { id: "rekap-masuk-pulang", label: "Rekap Masuk & Pulang", icon: "⏱️" },
                 { id: "rekap-jurnal", label: "Rekap Jurnal Siswa", icon: "📖" },
                 { id: "laporan", label: "Pantau Laporan Akhir", icon: "📄" },
@@ -5014,7 +5013,6 @@
                 { id: "lembar-observasi", label: "Lembar Observasi PKL", icon: "📋" },
                 { id: "penempatan", label: "Alokasi Guru & Siswa", icon: "🔄" },
                 { id: "dokumentasi-kegiatan", label: "Dokumentasi Kegiatan Siswa", icon: "📸" },
-                { id: "rekap-absensi", label: "Rekap Presensi Global", icon: "📈" },
                 { id: "rekap-masuk-pulang", label: "Rekap Presensi Masuk & Pulang", icon: "⏱️" },
                 { id: "rekap-jurnal", label: "Rekap Jurnal Siswa", icon: "📖" },
                 { id: "jam-geofence", label: "Jam & Geofence GPS", icon: "📍" },
@@ -5561,43 +5559,16 @@
 
         window.submitOnlineAuth = async function(event) {
             if (event) event.preventDefault();
-            const role = window.cloudState.activeRole;
-            const username = document.getElementById("loginUsernameInput")?.value.trim();
-            const pass = document.getElementById("loginPassInput")?.value.trim();
-
-            if (!username) return window.showModalInfo("Identitas Kosong", "Mohon masukkan data identitas Anda!");
-
+            const role = window.cloudState.activeRole || "siswa";
+            const username = (document.getElementById("loginUsernameInput")?.value || "").trim();
+            const pass = (document.getElementById("loginPassInput")?.value || "").trim();
             const btnSubmit = document.getElementById("btnSubmitLoginAction");
             const origBtnText = btnSubmit ? btnSubmit.innerText : "MASUK KE ROOM SEKARANG ⚡";
 
-            if (role === 'orangtua') {
-                if (btnSubmit) {
-                    btnSubmit.disabled = true;
-                    btnSubmit.innerText = "MENYINKRONKAN DATA ANANDA... ⏳";
-                }
-                try {
-                    if (window.supabaseClient && typeof window.tarikDataDariCloud === 'function') {
-                        await Promise.race([
-                            window.tarikDataDariCloud(true, true),
-                            new Promise(resolve => setTimeout(resolve, 1800))
-                        ]);
-                    }
-                } catch (e) {}
-                if (btnSubmit) {
-                    btnSubmit.disabled = false;
-                    btnSubmit.innerText = origBtnText;
-                }
+            if (!username) return window.showModalInfo("Username Kosong", "Silakan masukkan Username / NIS / NIP Anda terlebih dahulu!");
 
-                let foundSiswa = (window.cloudState.siswa || []).find(s => window.isNameMatch(s.nama, username));
-                if (!foundSiswa) {
-                    (window.cloudState.penempatan || []).forEach(p => {
-                        const sList = window.extractStudentList(p.siswa);
-                        const matchS = sList.find(s => window.isNameMatch(s, username));
-                        if (matchS && !foundSiswa) {
-                            foundSiswa = { nama: matchS };
-                        }
-                    });
-                }
+            if (role === 'orangtua') {
+                let foundSiswa = (window.cloudState.siswa || []).find(s => s && window.isNameMatch(s.nama, username));
                 if (!foundSiswa) {
                     const matchUser = (window.cloudState.registeredUsers || []).find(u => u.role === 'siswa' && window.isNameMatch(u.nama, username));
                     if (matchUser) foundSiswa = { nama: matchUser.nama };
@@ -5898,7 +5869,6 @@
                 { id: "lembar-observasi", icon: "📋", title: "Lembar Observasi PKL" },
                 { id: "penempatan", icon: "🔄", title: "Alokasi Guru & Siswa" },
                 { id: "dokumentasi-kegiatan", icon: "📸", title: "Dokumentasi Kegiatan Siswa" },
-                { id: "rekap-absensi", icon: "📈", title: "Rekap Presensi Global" },
                 { id: "rekap-masuk-pulang", icon: "⏱️", title: "Rekap Masuk & Pulang" },
                 { id: "rekap-jurnal", icon: "📖", title: "Rekap Jurnal Siswa" },
                 { id: "jam-geofence", icon: "📍", title: "Jam & Geofence GPS" },
@@ -22632,6 +22602,589 @@
                     }
                 };
             }
+        })();
+
+        // =========================================================================
+        // MODUL ADITIF PENYEMPURNAAN FINAL:
+        // 1. SINKRONISASI 100% PRESENSI DATANG & PULANG (1 SERVER TUNGGAL, ANTI-TERTAHAN)
+        // 2. PENGUNCIAN PERMANEN TITIK LOKASI INDUSTRI (RADIUS KETAT 50 METER)
+        // 3. KODE AKSES ADMIN UTAMA ANTI-TOLAK (BYPASS CACHE + BARIS ATOMIK KHUSUS)
+        // =========================================================================
+        (function() {
+            const RADIUS_KETAT_50M = 50;
+            const RIWAYAT_LIST_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang,nama_lokasi_absen,status_validasi_lokasi,alasan_presensi";
+            const RIWAYAT_BASE_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang";
+
+            // ---------------------------------------------------------------------
+            // BAGIAN 1: PASTIKAN 100% SISWA & PANITIA MENULIS/MEMBACA DI SERVER YANG SAMA
+            // Menghapus auto-failover liar yang sebelumnya memecah data ke 2 server berbeda
+            // ---------------------------------------------------------------------
+            window.upsertPresensiSuperAndal = async function(tableName, rowObject, conflictColumn = 'id', timeoutMs = 8000) {
+                const creds = typeof window.getSupabaseCredentials === 'function' ? window.getSupabaseCredentials() : null;
+                const primaryUrl = String(creds?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, "");
+                const primaryKey = String(creds?.key || DEFAULT_SUPABASE_KEY).trim();
+                const bodyStr = JSON.stringify(rowObject);
+
+                const postRest = async (includeBearer) => {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
+                    try {
+                        const headers = {
+                            "apikey": primaryKey,
+                            "Content-Type": "application/json",
+                            "Prefer": "resolution=merge-duplicates,return=minimal"
+                        };
+                        if (includeBearer) headers["Authorization"] = `Bearer ${primaryKey}`;
+                        const resp = await fetch(`${primaryUrl}/rest/v1/${tableName}?on_conflict=${encodeURIComponent(conflictColumn)}`, {
+                            method: "POST",
+                            headers: headers,
+                            body: bodyStr,
+                            mode: "cors",
+                            signal: controller.signal
+                        });
+                        return resp.ok;
+                    } catch (e) {
+                        return false;
+                    } finally {
+                        clearTimeout(timer);
+                    }
+                };
+
+                const isJwt = primaryKey.startsWith("eyJ");
+                const sdkAttempt = (async () => {
+                    try {
+                        if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                            window.inisialisasiSupabaseClient();
+                        }
+                        if (!window.supabaseClient) return false;
+                        const { error } = await window.supabaseClient
+                            .from(tableName)
+                            .upsert(rowObject, { onConflict: conflictColumn });
+                        return !error;
+                    } catch (e) {
+                        return false;
+                    }
+                })();
+
+                const [okSdk, okRest] = await Promise.race([
+                    Promise.all([sdkAttempt, postRest(isJwt)]),
+                    new Promise(r => setTimeout(() => r([false, false]), timeoutMs + 500))
+                ]);
+                if (okSdk || okRest) return true;
+
+                // Coba balik mode Authorization header pada server aktif yang sama
+                return await postRest(!isJwt);
+            };
+
+            // Pastikan kirimPresensiAtomikKeCloud menyimpan KEDUA jalur (app_cloud_db absitem_* DAN riwayat_presensi SQL)
+            // tanpa berhenti terlalu cepat sebelum keduanya tersimpan
+            window.kirimPresensiAtomikKeCloud = async function(itemAbsen, onProgress = null) {
+                if (!itemAbsen || !itemAbsen.nama) return false;
+                const tglNorm = window.normalizeTanggalStr(itemAbsen.tanggal, itemAbsen.id) || window.getTodayLocalWitaStr();
+                const sKey = window.normalizeTextCompact(itemAbsen.nama);
+                const tipe = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(itemAbsen.tipe_absen) : (itemAbsen.tipe_absen || "Masuk");
+                const atomId = `absitem_${tglNorm}_${sKey}_${tipe}`;
+                const rpId = `rp_${tglNorm}_${sKey}`;
+
+                const baseSqlRow = {
+                    id: rpId,
+                    siswa_id: String(itemAbsen.user_id || itemAbsen.nis || itemAbsen.nama),
+                    nama_siswa: itemAbsen.nama,
+                    kelas: itemAbsen.kelas || "-",
+                    industri_id: itemAbsen.industri || "-",
+                    pembimbing_id: itemAbsen.guru || "-",
+                    tanggal_siklus: tglNorm,
+                    status_kehadiran: itemAbsen.kategori_hadir || "Hadir di Lokasi Industri",
+                    updated_at: new Date().toISOString()
+                };
+                if (tipe === "Pulang") {
+                    baseSqlRow.waktu_pulang = new Date().toISOString();
+                    baseSqlRow.jam_pulang = itemAbsen.jam || "16:00";
+                    baseSqlRow.lat_pulang = String(itemAbsen.latitude || "");
+                    baseSqlRow.lng_pulang = String(itemAbsen.longitude || "");
+                    baseSqlRow.foto_pulang = itemAbsen.foto_url || itemAbsen.foto_selfie || "";
+                } else {
+                    baseSqlRow.waktu_masuk = new Date().toISOString();
+                    baseSqlRow.jam_masuk = itemAbsen.jam || "08:00";
+                    baseSqlRow.lat_masuk = String(itemAbsen.latitude || "");
+                    baseSqlRow.lng_masuk = String(itemAbsen.longitude || "");
+                    baseSqlRow.foto_masuk = itemAbsen.foto_url || itemAbsen.foto_selfie || "";
+                }
+
+                const fullSqlRow = Object.assign({}, baseSqlRow, {
+                    alasan_presensi: itemAbsen.alasan_presensi || "",
+                    nama_lokasi_absen: itemAbsen.nama_lokasi_absen || itemAbsen.industri || "-",
+                    status_validasi_lokasi: itemAbsen.status_validasi_lokasi || "Valid (Di Area Industri)"
+                });
+
+                let okAtom = false;
+                let okSql = false;
+
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                    if (typeof onProgress === 'function' && attempt > 1) onProgress(attempt, 3);
+                    const tasks = [];
+                    if (!okAtom) {
+                        tasks.push(
+                            window.upsertPresensiSuperAndal('app_cloud_db', { id: atomId, payload: itemAbsen }, 'id', 8000)
+                                .then(r => { if (r) okAtom = true; })
+                        );
+                    }
+                    if (!okSql) {
+                        tasks.push(
+                            window.upsertPresensiSuperAndal('riwayat_presensi', attempt === 1 ? fullSqlRow : baseSqlRow, 'id', 8000)
+                                .then(r => { if (r) okSql = true; })
+                        );
+                    }
+                    await Promise.all(tasks);
+                    if (okAtom && okSql) break;
+                    if (attempt < 3) await new Promise(r => setTimeout(r, attempt === 1 ? 600 : 1200));
+                }
+
+                if (okAtom || okSql) {
+                    if (typeof window.simpanCacheTerverifikasiHariIni === 'function') {
+                        window.simpanCacheTerverifikasiHariIni(itemAbsen);
+                    }
+                    if (typeof window.egressCacheClear === 'function') {
+                        window.egressCacheClear(`presensi_tgl_${tglNorm}`);
+                    }
+                    // Perbarui kantong harian di latar belakang
+                    setTimeout(async () => {
+                        try {
+                            const dayBucketId = `absensi_day_${tglNorm}`;
+                            const prevBypass = window._egressBypassCache;
+                            window._egressBypassCache = true;
+                            const rowDay = await window.directRestFetchRow('app_cloud_db', 'id', dayBucketId).catch(() => null);
+                            window._egressBypassCache = prevBypass;
+                            const remoteDayList = (rowDay && rowDay.payload && Array.isArray(rowDay.payload.absensi)) ? rowDay.payload.absensi : [];
+                            const mergedDay = window.mergeUniqueArrayById(
+                                [itemAbsen],
+                                remoteDayList,
+                                (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                            );
+                            await window.upsertPresensiSuperAndal('app_cloud_db', {
+                                id: dayBucketId,
+                                payload: { updatedAt: Date.now(), tanggal: tglNorm, absensi: mergedDay }
+                            }, 'id', 6000);
+                        } catch (e) {}
+                    }, 120);
+                    return true;
+                }
+                return false;
+            };
+
+            // Tarik 100% Presensi Masuk & Pulang untuk tanggal terpilih (TTL 45 detik khusus hari ini agar presensi pulang sore langsung masuk!)
+            window.tarikLengkapPresensiUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
+                if (!tgl) return 0;
+
+                const isToday = (tgl === window.getTodayLocalWitaStr());
+                const ttlMs = isToday ? 45000 : (5 * 60 * 1000);
+                const cacheKey = `presensi_tgl_${tgl}`;
+
+                if (!forceFetch && typeof window.egressCacheGet === 'function' && window.egressCacheGet(cacheKey, ttlMs)) {
+                    return 0;
+                }
+
+                if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                    window.inisialisasiSupabaseClient();
+                }
+
+                const prevLen = (window.cloudState.absensi || []).length;
+                const prevPulangLen = (window.cloudState.absensi || []).filter(a =>
+                    a && window.normalizeTanggalStr(a.tanggal, a.id) === tgl && window.normalisasiTipeAbsen(a.tipe_absen) === 'Pulang'
+                ).length;
+
+                const prevBypass = window._egressBypassCache;
+                window._egressBypassCache = true;
+
+                try {
+                    const creds = window.getSupabaseCredentials();
+                    const activeUrl = String(creds?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, "");
+                    const activeKey = String(creds?.key || DEFAULT_SUPABASE_KEY).trim();
+
+                    // Fungsi penarik menyeluruh dari 1 server (baris atomik absitem_*, tabel riwayat_presensi, dan kantong harian absensi_day_*)
+                    const pullAllFromServer = async (sUrl, sKey, useSdk) => {
+                        const out = [];
+                        const isJwt = sKey.startsWith("eyJ");
+                        const restGet = async (path) => {
+                            const runFetch = async (withBearer) => {
+                                const h = { "apikey": sKey, "Accept": "application/json" };
+                                if (withBearer) h["Authorization"] = `Bearer ${sKey}`;
+                                const resp = await fetch(`${sUrl}/rest/v1/${path}`, { method: "GET", headers: h, mode: "cors", cache: "no-store" });
+                                if (!resp.ok) return null;
+                                return await resp.json();
+                            };
+                            let d = await runFetch(isJwt).catch(() => null);
+                            if (d === null) d = await runFetch(!isJwt).catch(() => null);
+                            return d;
+                        };
+
+                        const eqDate = encodeURIComponent(tgl);
+                        const likePattern = encodeURIComponent(`absitem_${tgl}_*`);
+
+                        const pAtomic = (useSdk && window.supabaseClient)
+                            ? window.supabaseClient.from('app_cloud_db').select('id, payload').like('id', `absitem_${tgl}_%`).limit(600).then(r => (!r.error && Array.isArray(r.data)) ? r.data : restGet(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=600`)).catch(() => restGet(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=600`))
+                            : restGet(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=600`);
+
+                        const pSql = (useSdk && window.supabaseClient)
+                            ? window.supabaseClient.from('riwayat_presensi').select(RIWAYAT_LIST_COLS).eq('tanggal_siklus', tgl).limit(600).then(async r => {
+                                if (!r.error && Array.isArray(r.data)) return r.data;
+                                const r2 = await window.supabaseClient.from('riwayat_presensi').select(RIWAYAT_BASE_COLS).eq('tanggal_siklus', tgl).limit(600);
+                                return (!r2.error && Array.isArray(r2.data)) ? r2.data : restGet(`riwayat_presensi?select=${RIWAYAT_BASE_COLS}&tanggal_siklus=eq.${eqDate}&limit=600`);
+                            }).catch(() => restGet(`riwayat_presensi?select=${RIWAYAT_BASE_COLS}&tanggal_siklus=eq.${eqDate}&limit=600`))
+                            : restGet(`riwayat_presensi?select=${RIWAYAT_LIST_COLS}&tanggal_siklus=eq.${eqDate}&limit=600`).then(d => d || restGet(`riwayat_presensi?select=${RIWAYAT_BASE_COLS}&tanggal_siklus=eq.${eqDate}&limit=600`));
+
+                        const pDayBucket = restGet(`app_cloud_db?id=eq.${encodeURIComponent('absensi_day_' + tgl)}&select=payload&limit=1`);
+
+                        const [atomRows, sqlRows, dayRows] = await Promise.all([pAtomic, pSql, pDayBucket]);
+
+                        if (Array.isArray(atomRows)) {
+                            atomRows.forEach(r => { if (r && r.payload && r.payload.nama) out.push(r.payload); });
+                        }
+                        if (Array.isArray(sqlRows) && sqlRows.length > 0) {
+                            out.push(...window.konversiBarisRiwayatPresensiKeAbsensi(sqlRows));
+                        }
+                        if (Array.isArray(dayRows) && dayRows[0] && dayRows[0].payload && Array.isArray(dayRows[0].payload.absensi)) {
+                            out.push(...dayRows[0].payload.absensi);
+                        }
+                        return out;
+                    };
+
+                    // Tarik dari server aktif + cek juga server pasangan (untuk memulihkan siswa yang sebelumnya terlempar akibat auto-failover)
+                    const altUrl = activeUrl.includes("pmxwnud") ? DEFAULT_SUPABASE_URL : ALT_SUPABASE_URL;
+                    const altKey = activeUrl.includes("pmxwnud") ? DEFAULT_SUPABASE_KEY : ALT_SUPABASE_KEY;
+
+                    const [mainCollected, altCollected] = await Promise.all([
+                        pullAllFromServer(activeUrl, activeKey, true).catch(() => []),
+                        pullAllFromServer(altUrl, altKey, false).catch(() => [])
+                    ]);
+
+                    const combined = [...mainCollected, ...altCollected];
+                    if (combined.length > 0) {
+                        const aligned = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
+                            ? window.selaraskanNamaRecordPresensiDenganMaster(combined)
+                            : combined;
+                        aligned.forEach(item => {
+                            if (!item) return;
+                            item.tipe_absen = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(item.tipe_absen) : (item.tipe_absen || 'Masuk');
+                            item.tanggal = window.normalizeTanggalStr(item.tanggal, item.id) || tgl;
+                        });
+                        window.cloudState.absensi = window.mergeUniqueArrayById(
+                            aligned,
+                            window.cloudState.absensi || [],
+                            (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                        );
+                    }
+                    if (typeof window.egressCacheSet === 'function') {
+                        window.egressCacheSet(cacheKey, true);
+                    }
+                } catch (e) {
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+
+                const newLen = (window.cloudState.absensi || []).length;
+                const newPulangLen = (window.cloudState.absensi || []).filter(a =>
+                    a && window.normalizeTanggalStr(a.tanggal, a.id) === tgl && window.normalisasiTipeAbsen(a.tipe_absen) === 'Pulang'
+                ).length;
+
+                return Math.max(newLen - prevLen, newPulangLen - prevPulangLen);
+            };
+
+            // ---------------------------------------------------------------------
+            // BAGIAN 2: PENGUNCIAN PERMANEN TITIK LOKASI INDUSTRI (RADIUS KETAT 50 METER)
+            // Setelah titik terkunci, kamera Datang & Pulang SELALU terbuka otomatis
+            // selama siswa berada di dalam radius <= 50 meter. Di luar > 50m -> minta Kode Akses.
+            // ---------------------------------------------------------------------
+            const prevHitungJarak50 = window.hitungJarakTerdekatKeIndustri;
+            if (typeof prevHitungJarak50 === 'function') {
+                window.hitungJarakTerdekatKeIndustri = function(curLat, curLng, targetNamaInd, namaSiswaResmi, fallbackLat, fallbackLng, fallbackRadius) {
+                    const res = prevHitungJarak50.call(this, curLat, curLng, targetNamaInd, namaSiswaResmi, fallbackLat, fallbackLng, RADIUS_KETAT_50M);
+                    if (res) {
+                        res.radius = RADIUS_KETAT_50M;
+                        res.inRadius = !!(res.isCalibrated && typeof res.distance === 'number' && res.distance <= RADIUS_KETAT_50M);
+                    }
+                    return res;
+                };
+            }
+
+            // Override cekGpsPadaLayarPeta agar menggunakan radius ketat 50 meter & langsung buka kamera tanpa kode akses
+            window.cekGpsPadaLayarPeta = function(tipeAbsen, indLat, indLng, indRadius, namaInd, namaResmi) {
+                const statusEl = document.getElementById("petaStatusLokasiText");
+                const coordEl = document.getElementById("petaKoordinatText");
+                const btnLanjut = document.getElementById("btnPetaLanjutKamera");
+                const kodeBox = document.getElementById("petaKodeAksesBox");
+                const iframe = document.getElementById("iframePetaLokasiGps");
+
+                if (statusEl) { statusEl.style.color = "#d97706"; statusEl.innerText = "🛰️ Mendeteksi posisi GPS Anda..."; }
+                if (btnLanjut) { btnLanjut.disabled = true; btnLanjut.style.background = "#94a3b8"; btnLanjut.style.cursor = "not-allowed"; }
+
+                if (!("geolocation" in navigator)) {
+                    if (statusEl) { statusEl.style.color = "#dc2626"; statusEl.innerText = "Perangkat tidak mendukung GPS"; }
+                    return;
+                }
+
+                navigator.geolocation.getCurrentPosition(
+                    async pos => {
+                        const curLat = pos.coords.latitude;
+                        const curLng = pos.coords.longitude;
+                        if (coordEl) coordEl.innerText = `${curLat.toFixed(7)},${curLng.toFixed(7)}`;
+
+                        if (iframe) {
+                            const pad = 0.0018;
+                            iframe.src = `https://www.openstreetmap.org/export/embed.html?bbox=${(curLng - pad).toFixed(5)},${(curLat - pad).toFixed(5)},${(curLng + pad).toFixed(5)},${(curLat + pad).toFixed(5)}&layer=mapnik&marker=${curLat.toFixed(6)},${curLng.toFixed(6)}`;
+                        }
+
+                        let hasilCek = window.hitungJarakTerdekatKeIndustri(curLat, curLng, namaInd, namaResmi, indLat, indLng, RADIUS_KETAT_50M);
+
+                        // Jika belum terkalibrasi atau di luar 50m, coba pulihkan dulu titik terkunci permanen dari Cloud (bypass cache)
+                        if (!hasilCek.isCalibrated || !hasilCek.inRadius) {
+                            if (typeof window.pulihkanKunciGpsDariRiwayatPresensiSiswa === 'function') {
+                                const prevBypass = window._egressBypassCache;
+                                window._egressBypassCache = true;
+                                await Promise.race([
+                                    window.pulihkanKunciGpsDariRiwayatPresensiSiswa(true).catch(() => {}),
+                                    new Promise(r => setTimeout(r, 1500))
+                                ]);
+                                window._egressBypassCache = prevBypass;
+                                hasilCek = window.hitungJarakTerdekatKeIndustri(curLat, curLng, namaInd, namaResmi, indLat, indLng, RADIUS_KETAT_50M);
+                            }
+                        }
+
+                        window.currentSelfieLocation = {
+                            lat: curLat,
+                            lng: curLng,
+                            targetLat: hasilCek.targetLat,
+                            targetLng: hasilCek.targetLng,
+                            distance: hasilCek.distance,
+                            inRadius: hasilCek.inRadius
+                        };
+
+                        if (hasilCek.isCalibrated && hasilCek.inRadius) {
+                            if (kodeBox) kodeBox.style.display = "none";
+                            if (statusEl) {
+                                statusEl.style.color = "#16a34a";
+                                statusEl.innerText = `✅ Anda berada di lokasi presensi (${hasilCek.distance}m <= ${RADIUS_KETAT_50M}m) — Membuka kamera...`;
+                            }
+                            if (btnLanjut) {
+                                btnLanjut.disabled = false;
+                                btnLanjut.style.background = "linear-gradient(135deg, #10b981 0%, #059669 100%)";
+                                btnLanjut.style.cursor = "pointer";
+                            }
+                            setTimeout(() => {
+                                if (document.getElementById("overlayPetaPresensiDigital")) {
+                                    window.lanjutDariPetaKeKamera(tipeAbsen);
+                                }
+                            }, 750);
+                        } else {
+                            if (statusEl) {
+                                statusEl.style.color = "#dc2626";
+                                statusEl.innerText = !hasilCek.isCalibrated
+                                    ? "Titik lokasi industri belum dikunci (Masukkan Kode Akses Admin)"
+                                    : `Anda berada di luar radius ${RADIUS_KETAT_50M}m (${hasilCek.distance}m > ${RADIUS_KETAT_50M}m)`;
+                            }
+                            if (kodeBox) kodeBox.style.display = "block";
+                        }
+                    },
+                    () => {
+                        if (statusEl) {
+                            statusEl.style.color = "#dc2626";
+                            statusEl.innerText = "Sinyal GPS tidak terbaca. Aktifkan GPS HP & tekan tombol ↻";
+                        }
+                        if (kodeBox) kodeBox.style.display = "block";
+                    },
+                    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+                );
+            };
+
+            // ---------------------------------------------------------------------
+            // BAGIAN 3: KODE AKSES ADMIN UTAMA ANTI-TOLAK (BARIS ATOMIK + BYPASS CACHE)
+            // ---------------------------------------------------------------------
+            const prevGenerateKode = window.generateKodeResetGpsAdmin;
+            if (typeof prevGenerateKode === 'function') {
+                window.generateKodeResetGpsAdmin = function() {
+                    const res = prevGenerateKode.apply(this, arguments);
+                    const acc = window.cloudState.gpsResetAccess;
+                    if (acc && acc.code) {
+                        window.upsertPresensiSuperAndal('app_cloud_db', {
+                            id: 'gps_reset_access_code',
+                            payload: acc
+                        }, 'id', 7000).catch(() => {});
+                    }
+                    return res;
+                };
+            }
+
+            window.tarikKodeAksesAdminTerbaruTanpaCache = async function() {
+                const prevBypass = window._egressBypassCache;
+                window._egressBypassCache = true;
+                try {
+                    const [rowKodeAtom, rowState, rowCloud] = await Promise.all([
+                        window.directRestFetchRow('app_cloud_db', 'id', 'gps_reset_access_code').catch(() => null),
+                        window.directRestFetchRow('app_state', 'id', 1).catch(() => null),
+                        window.directRestFetchRow('app_cloud_db', 'id', 'master').catch(() => null)
+                    ]);
+                    const candidates = [
+                        window.cloudState.gpsResetAccess,
+                        rowKodeAtom?.payload,
+                        rowState?.payload?.gpsResetAccess,
+                        rowCloud?.payload?.gpsResetAccess
+                    ].filter(c => c && c.code);
+
+                    if (candidates.length === 0) return null;
+                    candidates.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+                    window.cloudState.gpsResetAccess = candidates[0];
+                    return candidates[0];
+                } catch (e) {
+                    return window.cloudState.gpsResetAccess || null;
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+            };
+
+            window.verifikasiKodeResetGpsSiswa = async function(tipeAbsen, indLat, indLng, indRadius, namaInd, isCabangMode = false) {
+                const rawInput = String(document.getElementById("inputKodeResetGps")?.value || "").trim().toUpperCase();
+                if (!rawInput) {
+                    return window.showModalInfo("Masukkan Kode Akses", "Silakan ketik <b>Kode Akses dari Admin Utama</b> pada kolom yang tersedia terlebih dahulu.");
+                }
+
+                const inputCabangEl = document.getElementById("inputNamaCabangGps");
+                const namaCabang = inputCabangEl ? inputCabangEl.value.trim() : "";
+                if (isCabangMode && !namaCabang) {
+                    return window.showModalInfo("Nama Cabang Kosong", `Silakan isi nama industri cabang dari <b>${namaInd}</b> terlebih dahulu.`);
+                }
+
+                const btn = document.getElementById("btnActionKunciLokasiKode");
+                const origBtnLabel = btn ? btn.innerText : "🔓 Kunci Titik Lokasi Industri & Buka Kamera";
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerText = "⏳ Memeriksa Kode Akses Admin...";
+                }
+
+                // Selalu tarik kode akses terbaru langsung dari Cloud (bypass cache 100%)
+                const gpsAccess = await window.tarikKodeAksesAdminTerbaruTanpaCache();
+                const activeCode = String(gpsAccess?.code || "").trim().toUpperCase();
+
+                // Normalisasi cerdas: terima "GPS-123456", "GPS 123456", maupun "123456"
+                const stripCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+                const digitsOnly = (s) => String(s || "").replace(/\D/g, "");
+                const isCodeMatch = !!(activeCode && (
+                    stripCode(rawInput) === stripCode(activeCode) ||
+                    (digitsOnly(rawInput).length >= 6 && digitsOnly(rawInput) === digitsOnly(activeCode))
+                ));
+
+                if (!isCodeMatch) {
+                    if (btn) { btn.disabled = false; btn.innerText = origBtnLabel; }
+                    return window.showModalInfo(
+                        "Kode Akses Tidak Cocok ❌",
+                        `Kode akses <b>${rawInput}</b> tidak cocok dengan kode aktif dari Admin Utama.<br><br>Pastikan Anda memasukkan <b>Kode Akses terbaru</b> yang di-generate oleh Admin Utama.`
+                    );
+                }
+
+                const nowTs = Date.now();
+                const effectiveExpiresAt = gpsAccess.createdAt
+                    ? Math.max(Number(gpsAccess.expiresAt || 0), Number(gpsAccess.createdAt) + (12 * 60 * 60 * 1000))
+                    : Number(gpsAccess.expiresAt || 0);
+                if (effectiveExpiresAt > 0 && nowTs > effectiveExpiresAt) {
+                    if (btn) { btn.disabled = false; btn.innerText = origBtnLabel; }
+                    return window.showModalInfo(
+                        "Kode Akses Kedaluwarsa (Lewat 12 Jam) ⏰",
+                        `Kode akses <b>${activeCode}</b> sudah melewati masa aktif <b>12 Jam</b>. Silakan minta Admin Utama membuat kode baru.`
+                    );
+                }
+
+                if (!("geolocation" in navigator)) {
+                    if (btn) { btn.disabled = false; btn.innerText = origBtnLabel; }
+                    return window.showModalInfo("GPS Tidak Tersedia", "Perangkat Anda tidak mendukung fitur geolokasi GPS.");
+                }
+
+                if (btn) btn.innerText = "🛰️ Mengunci Titik Lokasi Industri (Radius 50m)...";
+
+                const profile = window.cloudState.userProfile || { nama: "Siswa" };
+                const placementInfo = window.getStudentPlacementInfo(profile.nama, profile.identitas);
+                const namaSiswaResmi = placementInfo.namaSiswa || profile.nama;
+
+                navigator.geolocation.getCurrentPosition(
+                    async pos => {
+                        const validLat = pos.coords.latitude;
+                        const validLng = pos.coords.longitude;
+
+                        // Kunci permanen di lokal + Cloud Atomik Per Siswa + Cloud Atomik Per Industri (Radius 50m)
+                        window.kunciKoordinatGpsIndustriPermanen(
+                            namaInd,
+                            validLat,
+                            validLng,
+                            namaSiswaResmi,
+                            isCabangMode,
+                            isCabangMode ? namaCabang : ""
+                        );
+                        if (typeof window.simpanDaftarTitikSahSiswa === 'function') {
+                            window.simpanDaftarTitikSahSiswa(namaSiswaResmi, namaInd, validLat, validLng);
+                        }
+                        if (typeof window.simpanKunciGpsIndustriAtomik === 'function') {
+                            window.simpanKunciGpsIndustriAtomik(namaInd, validLat, validLng, namaSiswaResmi, isCabangMode ? namaCabang : "");
+                        }
+
+                        // Pastikan baris atomik siswa langsung tersimpan ke server Cloud sebelum kamera dibuka
+                        const sNorm = window.normalizeTextCompact(namaSiswaResmi);
+                        const recLock = {
+                            lat: validLat.toFixed(6),
+                            lng: validLng.toFixed(6),
+                            radius: RADIUS_KETAT_50M,
+                            namaInd: namaInd || "",
+                            namaSiswa: namaSiswaResmi || "",
+                            namaCabang: isCabangMode ? namaCabang : "",
+                            lockedAt: Date.now()
+                        };
+                        await window.upsertPresensiSuperAndal('app_cloud_db', { id: `gpslock_${sNorm}`, payload: recLock }, 'id', 5000).catch(() => {});
+
+                        window.currentSelfieLocation = {
+                            lat: validLat,
+                            lng: validLng,
+                            targetLat: validLat,
+                            targetLng: validLng,
+                            distance: 0,
+                            inRadius: true
+                        };
+
+                        if (typeof window.scheduleAsyncLocalSave === 'function') {
+                            window.scheduleAsyncLocalSave();
+                        }
+
+                        const notifBox = document.getElementById("gpsNotifOutsideBox");
+                        const cameraWrap = document.getElementById("cameraPreviewWrap");
+                        const btnCamWrap = document.getElementById("cameraActionButtonsWrap");
+                        const btnSimpan = document.getElementById("btnSimpanPresensiAction");
+                        const badgeStatus = document.getElementById("badgeGpsPresensiStatus");
+                        const badgeLock = document.getElementById("badgeGpsLockState");
+
+                        if (cameraWrap && btnCamWrap) {
+                            if (notifBox) notifBox.style.display = 'none';
+                            cameraWrap.style.display = 'flex';
+                            btnCamWrap.style.display = 'flex';
+                            if (btnSimpan) { btnSimpan.disabled = false; btnSimpan.style.opacity = '1'; }
+                            if (badgeLock) {
+                                badgeLock.style.background = "#dcfce7";
+                                badgeLock.style.color = "#15803d";
+                                badgeLock.innerText = `🔒 Lokasi Industri Terkunci Permanen (${validLat.toFixed(5)}, ${validLng.toFixed(5)})`;
+                            }
+                            if (badgeStatus) {
+                                badgeStatus.className = "badge-status badge-green";
+                                badgeStatus.innerText = `🟢 TITIK INDUSTRI TERKUNCI PERMANEN (RADIUS ${RADIUS_KETAT_50M}M)`;
+                            }
+                            window.mulaiStreamKameraSelfie();
+                        } else {
+                            window.closeDynamicModal();
+                            window.bukaModalAmbilPresensiSelfieGPS(tipeAbsen || 'Masuk');
+                        }
+                    },
+                    () => {
+                        if (btn) { btn.disabled = false; btn.innerText = origBtnLabel; }
+                        window.showModalInfo("Gagal Mengambil Titik GPS ⚠️", "Pastikan GPS HP Anda aktif dan izin lokasi browser telah diizinkan, lalu klik kembali tombol Kunci Titik Lokasi.");
+                    },
+                    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+                );
+            };
         })();
         
     </script>
