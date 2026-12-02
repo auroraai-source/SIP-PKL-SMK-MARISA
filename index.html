@@ -3226,8 +3226,11 @@
         // Ubah DEFAULT_SUPABASE_URL & DEFAULT_SUPABASE_KEY di bawah ini jika ingin
         // mengganti server secara permanen di dalam kode sumber aplikasi:
         // =========================================================================
-        const DEFAULT_SUPABASE_URL = "https://tywpuyroditvyfjvcbho.supabase.co";
-        const DEFAULT_SUPABASE_KEY = "sb_publishable_3PyRs5-RR8Ys7hp0GBjX-g_3QE6M80r";
+        const DEFAULT_SUPABASE_URL = "https://tobyuffkjowdmcvygwht.supabase.co";
+        const DEFAULT_SUPABASE_KEY = "sb_publishable_RWHKkL2iW9UpPKIm7boZIQ_sft-6be_";
+
+        const ALT_SUPABASE_URL = "https://pmxwnudmaszwcncizklp.supabase.co";
+        const ALT_SUPABASE_KEY = "sb_publishable_cVFUoNE6w-5ABPNmTrvJ9Q_7AfsxcnC";
 
         window.isCloudConnected = false;
         window.supabaseClient = null;
@@ -21906,40 +21909,68 @@
             };
 
             // 4. Bungkus directRestGetQuery & directRestFetchRow dengan Cache TTL + Anti-Loop + Fallback Kolom
-            const origDirectRestGetQuery = window.directRestGetQuery;
-            if (typeof origDirectRestGetQuery === 'function') {
-                window.directRestGetQuery = async function(queryPath) {
-                    const cleanPath = sanitizeSelectQueryPath(queryPath);
-                    const epKey = "get_" + cleanPath.split("?")[0];
-                    const cacheKey = "q_" + cleanPath;
+            //    PERBAIKAN: Jangan paksa header "Authorization: Bearer" untuk kunci sb_publishable_* (mencegah HTTP 401)
+            window.directRestGetQuery = async function(queryPath) {
+                const cleanPath = sanitizeSelectQueryPath(queryPath);
+                const epKey = "get_" + cleanPath.split("?")[0];
+                const cacheKey = "q_" + cleanPath;
 
-                    const cached = window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS);
-                    if (cached !== null) return cached;
+                const cached = window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS);
+                if (cached !== null) return cached;
 
-                    if (window.isEndpointInErrorCooldown(epKey)) return null;
+                if (window.isEndpointInErrorCooldown(epKey)) return null;
 
-                    try {
-                        let res = await origDirectRestGetQuery.call(this, cleanPath);
-                        // Fallback otomatis ke kolom dasar (tanpa foto) jika tabel SQL lama belum punya kolom tambahan
-                        if (res === null && cleanPath.startsWith("riwayat_presensi?") && cleanPath.includes(RIWAYAT_PRESENSI_LIST_COLS)) {
-                            const fallbackPath = cleanPath.replace(RIWAYAT_PRESENSI_LIST_COLS, RIWAYAT_PRESENSI_BASE_COLS);
-                            res = await origDirectRestGetQuery.call(this, fallbackPath);
-                        } else if (res === null && cleanPath.startsWith("jurnal_harian?") && cleanPath.includes(JURNAL_HARIAN_LIST_COLS)) {
-                            const fallbackPath = cleanPath.replace(JURNAL_HARIAN_LIST_COLS, JURNAL_HARIAN_BASE_COLS);
-                            res = await origDirectRestGetQuery.call(this, fallbackPath);
-                        }
-                        if (res !== null && res !== undefined) {
-                            window.egressCacheSet(cacheKey, res);
-                            return res;
-                        }
-                        window.markEndpointErrorCooldown(epKey, 60000);
-                        return null;
-                    } catch (e) {
-                        window.markEndpointErrorCooldown(epKey, 90000);
-                        return null;
-                    }
+                const creds = typeof window.getSupabaseCredentials === 'function' ? window.getSupabaseCredentials() : null;
+                const baseUrl = String(creds?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, "");
+                const cleanKey = String(creds?.key || DEFAULT_SUPABASE_KEY).trim();
+                const isJwt = cleanKey.startsWith("eyJ");
+
+                const fetchRest = async (pathStr, withBearer) => {
+                    const headers = { "apikey": cleanKey, "Accept": "application/json" };
+                    if (withBearer) headers["Authorization"] = `Bearer ${cleanKey}`;
+                    const resp = await fetch(`${baseUrl}/rest/v1/${pathStr}`, {
+                        method: "GET",
+                        headers: headers,
+                        mode: "cors",
+                        cache: "no-store"
+                    });
+                    if (!resp.ok) return { ok: false, status: resp.status, data: null };
+                    return { ok: true, status: resp.status, data: await resp.json() };
                 };
-            }
+
+                try {
+                    let out = await fetchRest(cleanPath, isJwt);
+                    if (!out.ok && (out.status === 401 || out.status === 403)) {
+                        out = await fetchRest(cleanPath, !isJwt);
+                    }
+                    // Fallback otomatis ke kolom dasar (tanpa foto) jika tabel SQL belum memiliki kolom tambahan
+                    if (!out.ok && cleanPath.startsWith("riwayat_presensi?") && cleanPath.includes(RIWAYAT_PRESENSI_LIST_COLS)) {
+                        const fallbackPath = cleanPath.replace(RIWAYAT_PRESENSI_LIST_COLS, RIWAYAT_PRESENSI_BASE_COLS);
+                        out = await fetchRest(fallbackPath, isJwt);
+                        if (!out.ok && (out.status === 401 || out.status === 403)) {
+                            out = await fetchRest(fallbackPath, !isJwt);
+                        }
+                    } else if (!out.ok && cleanPath.startsWith("jurnal_harian?") && cleanPath.includes(JURNAL_HARIAN_LIST_COLS)) {
+                        const fallbackPath = cleanPath.replace(JURNAL_HARIAN_LIST_COLS, JURNAL_HARIAN_BASE_COLS);
+                        out = await fetchRest(fallbackPath, isJwt);
+                        if (!out.ok && (out.status === 401 || out.status === 403)) {
+                            out = await fetchRest(fallbackPath, !isJwt);
+                        }
+                    }
+
+                    if (out.ok && out.data !== null && out.data !== undefined) {
+                        window.egressCacheSet(cacheKey, out.data);
+                        return out.data;
+                    }
+                    if (out.status >= 500 || out.status === 0) {
+                        window.markEndpointErrorCooldown(epKey, 60000);
+                    }
+                    return null;
+                } catch (e) {
+                    window.markEndpointErrorCooldown(epKey, 90000);
+                    return null;
+                }
+            };
 
             const origDirectRestFetchRow = window.directRestFetchRow;
             if (typeof origDirectRestFetchRow === 'function') {
@@ -22022,6 +22053,7 @@
             };
 
             // 6. Hemat Egress untuk Penarikan Per Tanggal & Muat Lebih Banyak (+25 Baris)
+            //    Menggunakan Supabase SDK langsung (kebal HTTP 401 sb_publishable_*) + fallback REST
             window.tarikLengkapPresensiUntukTanggal = async function(targetDateStr, forceFetch = false) {
                 const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
                 if (!tgl) return 0;
@@ -22029,15 +22061,57 @@
                 if (!forceFetch && window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS)) return 0;
                 if (window.isEndpointInErrorCooldown("presensi_tgl")) return 0;
 
+                if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                    window.inisialisasiSupabaseClient();
+                }
+
                 const prevCount = (window.cloudState.absensi || []).length;
                 const prevBypass = window._egressBypassCache;
                 if (forceFetch) window._egressBypassCache = true;
                 try {
                     const eqDate = encodeURIComponent(tgl);
                     const likePattern = encodeURIComponent(`absitem_${tgl}_*`);
+
+                    const fetchAtomic = async () => {
+                        if (window.supabaseClient) {
+                            try {
+                                const { data, error } = await window.supabaseClient
+                                    .from('app_cloud_db')
+                                    .select('id, payload')
+                                    .like('id', `absitem_${tgl}_%`)
+                                    .limit(500);
+                                if (!error && Array.isArray(data)) return data;
+                            } catch (e) {}
+                        }
+                        return await window.directRestGetQuery(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=500`).catch(() => null);
+                    };
+
+                    const fetchSql = async () => {
+                        if (window.supabaseClient) {
+                            try {
+                                let { data, error } = await window.supabaseClient
+                                    .from('riwayat_presensi')
+                                    .select(RIWAYAT_PRESENSI_LIST_COLS)
+                                    .eq('tanggal_siklus', tgl)
+                                    .limit(500);
+                                if (error) {
+                                    const r2 = await window.supabaseClient
+                                        .from('riwayat_presensi')
+                                        .select(RIWAYAT_PRESENSI_BASE_COLS)
+                                        .eq('tanggal_siklus', tgl)
+                                        .limit(500);
+                                    data = r2.data;
+                                    error = r2.error;
+                                }
+                                if (!error && Array.isArray(data)) return data;
+                            } catch (e) {}
+                        }
+                        return await window.directRestGetQuery(`riwayat_presensi?select=${RIWAYAT_PRESENSI_LIST_COLS}&tanggal_siklus=eq.${eqDate}&limit=500`).catch(() => null);
+                    };
+
                     const [atomicRows, sqlRows, dayBucketRow] = await Promise.all([
-                        window.directRestGetQuery(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=350`).catch(() => null),
-                        window.directRestGetQuery(`riwayat_presensi?select=${RIWAYAT_PRESENSI_LIST_COLS}&tanggal_siklus=eq.${eqDate}&order=waktu_masuk.desc&limit=250`).catch(() => null),
+                        fetchAtomic(),
+                        fetchSql(),
                         window.directRestFetchRow('app_cloud_db', 'id', `absensi_day_${tgl}`).catch(() => null)
                     ]);
 
@@ -22081,15 +22155,57 @@
                 if (!forceFetch && window.egressCacheGet(cacheKey, EGRESS_CACHE_TTL_MS)) return 0;
                 if (window.isEndpointInErrorCooldown("jurnal_tgl")) return 0;
 
+                if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                    window.inisialisasiSupabaseClient();
+                }
+
                 const prevCount = (window.cloudState.jurnal || []).length;
                 const prevBypass = window._egressBypassCache;
                 if (forceFetch) window._egressBypassCache = true;
                 try {
                     const eqDate = encodeURIComponent(tgl);
                     const likePattern = encodeURIComponent(`juritem_${tgl}_*`);
+
+                    const fetchAtomicJur = async () => {
+                        if (window.supabaseClient) {
+                            try {
+                                const { data, error } = await window.supabaseClient
+                                    .from('app_cloud_db')
+                                    .select('id, payload')
+                                    .like('id', `juritem_${tgl}_%`)
+                                    .limit(500);
+                                if (!error && Array.isArray(data)) return data;
+                            } catch (e) {}
+                        }
+                        return await window.directRestGetQuery(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=500`).catch(() => null);
+                    };
+
+                    const fetchSqlJur = async () => {
+                        if (window.supabaseClient) {
+                            try {
+                                let { data, error } = await window.supabaseClient
+                                    .from('jurnal_harian')
+                                    .select(JURNAL_HARIAN_LIST_COLS)
+                                    .eq('tanggal_kegiatan', tgl)
+                                    .limit(500);
+                                if (error) {
+                                    const r2 = await window.supabaseClient
+                                        .from('jurnal_harian')
+                                        .select(JURNAL_HARIAN_BASE_COLS)
+                                        .eq('tanggal_kegiatan', tgl)
+                                        .limit(500);
+                                    data = r2.data;
+                                    error = r2.error;
+                                }
+                                if (!error && Array.isArray(data)) return data;
+                            } catch (e) {}
+                        }
+                        return await window.directRestGetQuery(`jurnal_harian?select=${JURNAL_HARIAN_LIST_COLS}&tanggal_kegiatan=eq.${eqDate}&limit=500`).catch(() => null);
+                    };
+
                     const [atomicRows, sqlRows, dayBucketRow] = await Promise.all([
-                        window.directRestGetQuery(`app_cloud_db?id=like.${likePattern}&select=id,payload&limit=350`).catch(() => null),
-                        window.directRestGetQuery(`jurnal_harian?select=${JURNAL_HARIAN_LIST_COLS}&tanggal_kegiatan=eq.${eqDate}&order=tanggal_kegiatan.desc&limit=250`).catch(() => null),
+                        fetchAtomicJur(),
+                        fetchSqlJur(),
                         window.directRestFetchRow('app_cloud_db', 'id', `jurnal_day_${tgl}`).catch(() => null)
                     ]);
                     const collected = [];
@@ -22128,17 +22244,24 @@
                 window.egressCacheClear("q_riwayat_presensi");
                 window.egressCacheClear("q_app_cloud_db");
                 window.egressCacheClear("r_app_cloud_db_id_absensi_day_");
+                window.egressCacheClear("pg_riwayat_presensi");
                 window._endpointErrorCooldownMap = {};
+                window._egressPresensiPage = 0;
                 const tgl = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
                 await window.tarikLengkapPresensiUntukTanggal(tgl, true);
                 window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
             };
 
             window.muatLebihBanyakPresensi = async function() {
-                window._egressPresensiOffset = (window._egressPresensiOffset || 0) + 25;
-                const nextPage = Math.floor(window._egressPresensiOffset / 25) + 1;
-                const res = await window.fetchPaginatedSupabaseRange('riwayat_presensi', 'tanggal_siklus', nextPage, 25);
+                window._egressPresensiPage = (window._egressPresensiPage || 0) + 1;
+                const tgl = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                let added = 0;
+                if (window._egressPresensiPage === 1) {
+                    added += await window.tarikLengkapPresensiUntukTanggal(tgl, true);
+                }
+                const res = await window.fetchPaginatedSupabaseRange('riwayat_presensi', 'tanggal_siklus', window._egressPresensiPage, 25);
                 if (res && Array.isArray(res.rows) && res.rows.length > 0) {
+                    const beforeLen = (window.cloudState.absensi || []).length;
                     const conv = window.konversiBarisRiwayatPresensiKeAbsensi(res.rows);
                     const aligned = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
                         ? window.selaraskanNamaRecordPresensiDenganMaster(conv)
@@ -22148,9 +22271,50 @@
                         window.cloudState.absensi || [],
                         (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
                     );
+                    added += Math.max(0, (window.cloudState.absensi || []).length - beforeLen);
+                    window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+                } else if (added > 0) {
                     window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
                 } else {
-                    window.showModalInfo("Data Sudah Lengkap ✅", "Tidak ada data presensi tambahan di server.");
+                    window.showModalInfo("Data Sudah Lengkap ✅", "Seluruh data presensi dari server telah dimuat.");
+                }
+            };
+
+            window.segarkanDataJurnalDariCloud = async function() {
+                window.egressCacheClear("jurnal_");
+                window.egressCacheClear("q_jurnal_harian");
+                window.egressCacheClear("q_app_cloud_db");
+                window.egressCacheClear("r_app_cloud_db_id_jurnal_day_");
+                window.egressCacheClear("pg_jurnal_harian");
+                window._endpointErrorCooldownMap = {};
+                window._egressJurnalPage = 0;
+                const tgl = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                await window.tarikLengkapJurnalUntukTanggal(tgl, true);
+                window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+            };
+
+            window.muatLebihBanyakJurnal = async function() {
+                window._egressJurnalPage = (window._egressJurnalPage || 0) + 1;
+                const tgl = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                let added = 0;
+                if (window._egressJurnalPage === 1) {
+                    added += await window.tarikLengkapJurnalUntukTanggal(tgl, true);
+                }
+                const res = await window.fetchPaginatedSupabaseRange('jurnal_harian', 'tanggal_kegiatan', window._egressJurnalPage, 25);
+                if (res && Array.isArray(res.rows) && res.rows.length > 0) {
+                    const beforeLen = (window.cloudState.jurnal || []).length;
+                    const conv = window.konversiBarisJurnalHarianKeJurnal(res.rows);
+                    window.cloudState.jurnal = window.mergeUniqueArrayById(
+                        conv,
+                        window.cloudState.jurnal || [],
+                        (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                    );
+                    added += Math.max(0, (window.cloudState.jurnal || []).length - beforeLen);
+                    window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+                } else if (added > 0) {
+                    window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+                } else {
+                    window.showModalInfo("Data Sudah Lengkap ✅", "Seluruh data jurnal dari server telah dimuat.");
                 }
             };
 
