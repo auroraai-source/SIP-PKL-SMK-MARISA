@@ -3229,6 +3229,7 @@
         const DEFAULT_SUPABASE_URL = "https://tywpuyroditvyfjvcbho.supabase.co";
         const DEFAULT_SUPABASE_KEY = "sb_publishable_3PyRs5-RR8Ys7hp0GBjX-g_3QE6M80r";
 
+
         window.isCloudConnected = false;
         window.supabaseClient = null;
 
@@ -23182,6 +23183,1008 @@
                     { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
                 );
             };
+        })();
+
+        // =========================================================================
+        // MODUL ADITIF:
+        // 1. EDIT & HAPUS JURNAL HARIAN DI DASHBOARD SISWA (TERINTEGRASI CLOUD)
+        // 2. HAPUS TERPILIH & HAPUS MASAL REKAP JURNAL & REKAP PRESENSI DI PANITIA/ADMIN
+        // 3. REGISTRY PENGHAPUSAN GLOBAL LINTAS EKOSISTEM (SISWA, GURU, DUDI, ORTU, KEPSEK)
+        // =========================================================================
+        (function() {
+            const REGISTRY_STORAGE_KEY = "SIP_PKL_DELETED_REGISTRY_V1";
+
+            window.cloudState = window.cloudState || {};
+            window.cloudState.deletedRegistry = window.cloudState.deletedRegistry || {
+                absensiPurgeAllBefore: 0,
+                jurnalPurgeAllBefore: 0,
+                absensiPurgedDates: {},
+                jurnalPurgedDates: {},
+                absensiKeys: {},
+                jurnalKeys: {},
+                updatedAt: 0
+            };
+
+            try {
+                const rawReg = localStorage.getItem(REGISTRY_STORAGE_KEY);
+                if (rawReg) {
+                    const parsed = JSON.parse(rawReg);
+                    if (parsed && typeof parsed === 'object') {
+                        window.cloudState.deletedRegistry = Object.assign(
+                            {},
+                            window.cloudState.deletedRegistry,
+                            parsed
+                        );
+                    }
+                }
+            } catch (e) {}
+
+            // Helper pengekstrak timestamp dari ID record (misal abs_1764... atau jur_1764...)
+            const extractRecordTs = (rec) => {
+                if (!rec) return 0;
+                if (rec.updatedAt && !isNaN(Number(rec.updatedAt))) return Number(rec.updatedAt);
+                if (rec.createdAt && !isNaN(Number(rec.createdAt))) return Number(rec.createdAt);
+                const m = String(rec.id || "").match(/(\d{12,14})/);
+                if (m && m[1]) return parseInt(m[1], 10);
+                return 0;
+            };
+
+            window.getAbsensiRegistryKey = function(a) {
+                if (!a) return "";
+                const sKey = window.normalizeTextCompact(a.nama || "");
+                const tKey = window.normalizeTanggalStr(a.tanggal, a.id) || "";
+                const tipe = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || "Masuk");
+                return `${tKey}_${sKey}_${tipe}`;
+            };
+
+            window.getJurnalRegistryKey = function(j) {
+                if (!j) return "";
+                const sKey = window.normalizeTextCompact(j.siswa || j.nama_siswa || "");
+                const tKey = window.normalizeTanggalStr(j.tanggal || j.tanggal_kegiatan, j.id) || "";
+                const kKey = window.normalizeTextCompact(j.kegiatan || j.uraian_kegiatan || "").substring(0, 40);
+                return `${tKey}_${sKey}_${kKey}`;
+            };
+
+            // Helper hapus baris langsung di Supabase via SDK + fallback REST DELETE
+            window.hapusBarisDiSupabase = async function(tableName, columnName, operator, valueStr) {
+                const creds = typeof window.getSupabaseCredentials === 'function' ? window.getSupabaseCredentials() : null;
+                const baseUrl = String(creds?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, "");
+                const apiKey = String(creds?.key || DEFAULT_SUPABASE_KEY).trim();
+
+                try {
+                    if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                        window.inisialisasiSupabaseClient();
+                    }
+                    if (window.supabaseClient) {
+                        let q = window.supabaseClient.from(tableName).delete();
+                        if (operator === 'eq') q = q.eq(columnName, valueStr);
+                        else if (operator === 'like') q = q.like(columnName, valueStr);
+                        else if (operator === 'neq') q = q.neq(columnName, valueStr);
+                        const { error } = await q;
+                        if (!error) return true;
+                    }
+                } catch (e) {}
+
+                try {
+                    const isJwt = apiKey.startsWith("eyJ");
+                    const restOpVal = (operator === 'like')
+                        ? `like.${encodeURIComponent(String(valueStr).replace(/%/g, '*'))}`
+                        : `${operator}.${encodeURIComponent(valueStr)}`;
+                    const endpoint = `${baseUrl}/rest/v1/${tableName}?${columnName}=${restOpVal}`;
+
+                    const runDel = async (withBearer) => {
+                        const headers = { "apikey": apiKey };
+                        if (withBearer) headers["Authorization"] = `Bearer ${apiKey}`;
+                        const resp = await fetch(endpoint, { method: "DELETE", headers, mode: "cors" });
+                        return resp.ok;
+                    };
+                    let ok = await runDel(isJwt);
+                    if (!ok) ok = await runDel(!isJwt);
+                    return ok;
+                } catch (e) {
+                    return false;
+                }
+            };
+
+            // Terapkan Registry Penghapusan Global ke state lokal & cache siswa (agar data terhapus hilang di semua ekosistem)
+            window.terapkanRegistryPenghapusanGlobal = function() {
+                const reg = window.cloudState.deletedRegistry;
+                if (!reg || typeof reg !== 'object') return false;
+
+                let changed = false;
+                const absPurgeAll = Number(reg.absensiPurgeAllBefore || 0);
+                const jurPurgeAll = Number(reg.jurnalPurgeAllBefore || 0);
+                const absDates = reg.absensiPurgedDates || {};
+                const jurDates = reg.jurnalPurgedDates || {};
+                const absKeys = reg.absensiKeys || {};
+                const jurKeys = reg.jurnalKeys || {};
+
+                if (Array.isArray(window.cloudState.absensi)) {
+                    const prevLen = window.cloudState.absensi.length;
+                    window.cloudState.absensi = window.cloudState.absensi.filter(a => {
+                        if (!a) return false;
+                        const recTs = extractRecordTs(a);
+                        if (absPurgeAll > 0 && (recTs === 0 || recTs <= absPurgeAll)) return false;
+
+                        const tgl = window.normalizeTanggalStr(a.tanggal, a.id) || "";
+                        const datePurgeTs = Number(absDates[tgl] || 0);
+                        if (datePurgeTs > 0 && (recTs === 0 || recTs <= datePurgeTs)) return false;
+
+                        const kFull = window.getAbsensiRegistryKey(a);
+                        const kPair = `${tgl}_${window.normalizeTextCompact(a.nama || "")}`;
+                        const keyDelTs = Math.max(Number(absKeys[kFull] || 0), Number(absKeys[kPair] || 0), Number(absKeys[a.id] || 0));
+                        if (keyDelTs > 0 && (recTs === 0 || recTs <= keyDelTs)) return false;
+
+                        return true;
+                    });
+                    if (window.cloudState.absensi.length !== prevLen) changed = true;
+                }
+
+                if (Array.isArray(window.cloudState.jurnal)) {
+                    const prevLen = window.cloudState.jurnal.length;
+                    window.cloudState.jurnal = window.cloudState.jurnal.filter(j => {
+                        if (!j) return false;
+                        const recTs = extractRecordTs(j);
+                        if (jurPurgeAll > 0 && (recTs === 0 || recTs <= jurPurgeAll)) return false;
+
+                        const tgl = window.normalizeTanggalStr(j.tanggal || j.tanggal_kegiatan, j.id) || "";
+                        const datePurgeTs = Number(jurDates[tgl] || 0);
+                        if (datePurgeTs > 0 && (recTs === 0 || recTs <= datePurgeTs)) return false;
+
+                        const kFull = window.getJurnalRegistryKey(j);
+                        const keyDelTs = Math.max(Number(jurKeys[kFull] || 0), Number(jurKeys[j.id] || 0));
+                        if (keyDelTs > 0 && (recTs === 0 || recTs <= keyDelTs)) return false;
+
+                        return true;
+                    });
+                    if (window.cloudState.jurnal.length !== prevLen) changed = true;
+                }
+
+                // Bersihkan cache harian siswa (SIP_PKL_TODAY_VERIFIED_*) jika presensi hari ini telah dihapus masal oleh Panitia/Admin
+                try {
+                    const todayStr = window.getTodayLocalWitaStr();
+                    const todayPurgeTs = Math.max(absPurgeAll, Number(absDates[todayStr] || 0));
+                    for (let i = localStorage.length - 1; i >= 0; i--) {
+                        const lk = localStorage.key(i);
+                        if (!lk || !lk.startsWith("SIP_PKL_TODAY_VERIFIED_")) continue;
+                        const raw = localStorage.getItem(lk);
+                        if (!raw) continue;
+                        const box = JSON.parse(raw);
+                        if (!box || box.tanggal !== todayStr) continue;
+                        let boxChanged = false;
+                        ["Masuk", "Pulang"].forEach(tp => {
+                            const rec = box[tp];
+                            if (!rec) return;
+                            const rTs = extractRecordTs(rec);
+                            const kFull = window.getAbsensiRegistryKey(rec);
+                            const kPair = `${todayStr}_${window.normalizeTextCompact(rec.nama || "")}`;
+                            const kDel = Math.max(todayPurgeTs, Number(absKeys[kFull] || 0), Number(absKeys[kPair] || 0), Number(absKeys[rec.id] || 0));
+                            if (kDel > 0 && (rTs === 0 || rTs <= kDel)) {
+                                delete box[tp];
+                                boxChanged = true;
+                                changed = true;
+                            }
+                        });
+                        if (boxChanged) {
+                            if (!box.Masuk && !box.Pulang) localStorage.removeItem(lk);
+                            else localStorage.setItem(lk, JSON.stringify(box));
+                        }
+                    }
+                } catch (e) {}
+
+                return changed;
+            };
+
+            const gabungRegistry = (localReg, remoteReg) => {
+                const a = localReg || {};
+                const b = remoteReg || {};
+                const mergeMaxMap = (m1, m2) => {
+                    const out = Object.assign({}, m1 || {});
+                    Object.keys(m2 || {}).forEach(k => {
+                        out[k] = Math.max(Number(out[k] || 0), Number(m2[k] || 0));
+                    });
+                    return out;
+                };
+                return {
+                    absensiPurgeAllBefore: Math.max(Number(a.absensiPurgeAllBefore || 0), Number(b.absensiPurgeAllBefore || 0)),
+                    jurnalPurgeAllBefore: Math.max(Number(a.jurnalPurgeAllBefore || 0), Number(b.jurnalPurgeAllBefore || 0)),
+                    absensiPurgedDates: mergeMaxMap(a.absensiPurgedDates, b.absensiPurgedDates),
+                    jurnalPurgedDates: mergeMaxMap(a.jurnalPurgedDates, b.jurnalPurgedDates),
+                    absensiKeys: mergeMaxMap(a.absensiKeys, b.absensiKeys),
+                    jurnalKeys: mergeMaxMap(a.jurnalKeys, b.jurnalKeys),
+                    updatedAt: Math.max(Number(a.updatedAt || 0), Number(b.updatedAt || 0))
+                };
+            };
+
+            window.simpanRegistryPenghapusanKeCloud = async function() {
+                const reg = window.cloudState.deletedRegistry;
+                reg.updatedAt = Date.now();
+                try {
+                    localStorage.setItem(REGISTRY_STORAGE_KEY, JSON.stringify(reg));
+                } catch (e) {}
+
+                try {
+                    const prevBypass = window._egressBypassCache;
+                    window._egressBypassCache = true;
+                    const remoteRow = await window.directRestFetchRow('app_cloud_db', 'id', 'deleted_records_registry').catch(() => null);
+                    window._egressBypassCache = prevBypass;
+                    if (remoteRow && remoteRow.payload) {
+                        window.cloudState.deletedRegistry = gabungRegistry(reg, remoteRow.payload);
+                        localStorage.setItem(REGISTRY_STORAGE_KEY, JSON.stringify(window.cloudState.deletedRegistry));
+                    }
+                } catch (e) {}
+
+                if (typeof window.upsertPresensiSuperAndal === 'function') {
+                    await window.upsertPresensiSuperAndal('app_cloud_db', {
+                        id: 'deleted_records_registry',
+                        payload: window.cloudState.deletedRegistry
+                    }, 'id', 7000).catch(() => {});
+                } else if (typeof window.directRestUpsertRow === 'function') {
+                    await window.directRestUpsertRow('app_cloud_db', {
+                        id: 'deleted_records_registry',
+                        payload: window.cloudState.deletedRegistry
+                    }, 'id').catch(() => {});
+                }
+            };
+
+            window._lastPullDeletedRegistryAt = 0;
+            window.tarikRegistryPenghapusanDariCloud = async function(forceFetch = false) {
+                const nowMs = Date.now();
+                if (!forceFetch && (nowMs - (window._lastPullDeletedRegistryAt || 0) < 35000)) return false;
+                window._lastPullDeletedRegistryAt = nowMs;
+
+                const prevBypass = window._egressBypassCache;
+                if (forceFetch) window._egressBypassCache = true;
+                try {
+                    const row = await window.directRestFetchRow('app_cloud_db', 'id', 'deleted_records_registry').catch(() => null);
+                    if (row && row.payload && typeof row.payload === 'object') {
+                        window.cloudState.deletedRegistry = gabungRegistry(window.cloudState.deletedRegistry, row.payload);
+                        try {
+                            localStorage.setItem(REGISTRY_STORAGE_KEY, JSON.stringify(window.cloudState.deletedRegistry));
+                        } catch (e) {}
+                        const changed = window.terapkanRegistryPenghapusanGlobal();
+                        if (changed && typeof window.scheduleAsyncLocalSave === 'function') {
+                            window.scheduleAsyncLocalSave();
+                        }
+                        return changed;
+                    }
+                } catch (e) {
+                } finally {
+                    window._egressBypassCache = prevBypass;
+                }
+                return false;
+            };
+
+            // Sertakan deletedRegistry di dalam getSanitizedCloudPayload agar ikut tersimpan di app_state & master
+            const prevGetSanitizedPayload = window.getSanitizedCloudPayload;
+            if (typeof prevGetSanitizedPayload === 'function') {
+                window.getSanitizedCloudPayload = function() {
+                    const out = prevGetSanitizedPayload.apply(this, arguments);
+                    if (out && typeof out === 'object') {
+                        out.deletedRegistry = window.cloudState.deletedRegistry || {};
+                    }
+                    return out;
+                };
+            }
+
+            // Bungkus terapkanDataRealtime, tarikDataDariCloud, tarikLengkapPresensiUntukTanggal, tarikLengkapJurnalUntukTanggal, & sinkronkanStatusHariIniSiswaAktif
+            const prevTerapkanRealtime = window.terapkanDataRealtime;
+            if (typeof prevTerapkanRealtime === 'function') {
+                window.terapkanDataRealtime = function(cloudData, forceApply = false) {
+                    if (cloudData && cloudData.deletedRegistry) {
+                        window.cloudState.deletedRegistry = gabungRegistry(window.cloudState.deletedRegistry, cloudData.deletedRegistry);
+                        try { localStorage.setItem(REGISTRY_STORAGE_KEY, JSON.stringify(window.cloudState.deletedRegistry)); } catch (e) {}
+                    }
+                    const res = prevTerapkanRealtime.apply(this, arguments);
+                    window.terapkanRegistryPenghapusanGlobal();
+                    return res;
+                };
+            }
+
+            const prevTarikDataCloud = window.tarikDataDariCloud;
+            if (typeof prevTarikDataCloud === 'function') {
+                window.tarikDataDariCloud = async function(silent = true, forceApply = false) {
+                    await window.tarikRegistryPenghapusanDariCloud(forceApply).catch(() => {});
+                    const res = await prevTarikDataCloud.apply(this, arguments);
+                    const changed = window.terapkanRegistryPenghapusanGlobal();
+                    if (changed && window.cloudState.userProfile && window.cloudState.currentFeature) {
+                        window.openFeature(window.cloudState.currentFeature, undefined, true);
+                    }
+                    return res;
+                };
+            }
+
+            const prevTarikTglPresensi = window.tarikLengkapPresensiUntukTanggal;
+            if (typeof prevTarikTglPresensi === 'function') {
+                window.tarikLengkapPresensiUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                    await window.tarikRegistryPenghapusanDariCloud(forceFetch).catch(() => {});
+                    const res = await prevTarikTglPresensi.apply(this, arguments);
+                    window.terapkanRegistryPenghapusanGlobal();
+                    return res;
+                };
+            }
+
+            const prevTarikTglJurnal = window.tarikLengkapJurnalUntukTanggal;
+            if (typeof prevTarikTglJurnal === 'function') {
+                window.tarikLengkapJurnalUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                    await window.tarikRegistryPenghapusanDariCloud(forceFetch).catch(() => {});
+                    const res = await prevTarikTglJurnal.apply(this, arguments);
+                    window.terapkanRegistryPenghapusanGlobal();
+                    return res;
+                };
+            }
+
+            const prevSinkronSiswa = window.sinkronkanStatusHariIniSiswaAktif;
+            if (typeof prevSinkronSiswa === 'function') {
+                window.sinkronkanStatusHariIniSiswaAktif = async function(forceFetch = false) {
+                    await window.tarikRegistryPenghapusanDariCloud(forceFetch).catch(() => {});
+                    const res = await prevSinkronSiswa.apply(this, arguments);
+                    const changed = window.terapkanRegistryPenghapusanGlobal();
+                    if (changed && window.cloudState.currentFeature) {
+                        window.openFeature(window.cloudState.currentFeature, undefined, true);
+                    }
+                    return res || changed;
+                };
+            }
+
+            // =====================================================================
+            // BAGIAN 1: DASHBOARD SISWA — TOMBOL EDIT & HAPUS JURNAL HARIAN PKL
+            // =====================================================================
+            const prevRenderJurnalKegiatanSiswa = window.renderJurnalKegiatan;
+            if (typeof prevRenderJurnalKegiatanSiswa === 'function') {
+                window.renderJurnalKegiatan = function() {
+                    window.terapkanRegistryPenghapusanGlobal();
+                    let html = prevRenderJurnalKegiatanSiswa.apply(this, arguments);
+                    if (typeof html === 'string') {
+                        // Tambahkan tombol Edit berdampingan dengan tombol Hapus pada setiap baris jurnal siswa
+                        html = html.replace(
+                            /<button onclick="window\.konfirmasiHapusJurnalSiswa\((\d+)\)" class="btn-action btn-red" style="padding:4px 8px;">Hapus<\/button>/g,
+                            `<div style="display:flex; gap:5px; align-items:center; flex-wrap:nowrap;">
+                                <button type="button" onclick="window.bukaModalEditJurnalSiswa($1)" class="btn-action btn-amber" style="padding:5px 9px; font-size:11px; font-weight:850;">✏️ Edit</button>
+                                <button type="button" onclick="window.konfirmasiHapusJurnalSiswa($1)" class="btn-action btn-red" style="padding:5px 9px; font-size:11px; font-weight:850;">🗑️ Hapus</button>
+                            </div>`
+                        );
+                        html = html.replace('<th style="width:80px;">Aksi</th>', '<th style="width:140px;">Aksi</th>');
+                    }
+                    return html;
+                };
+            }
+
+            window.bukaModalEditJurnalSiswa = function(idx) {
+                const j = (window.cloudState.jurnal || [])[idx];
+                if (!j) return window.showModalInfo("Data Tidak Ditemukan", "Catatan jurnal tidak ditemukan.");
+
+                const tglVal = window.normalizeTanggalStr(j.tanggal, j.id) || window.getTodayLocalWitaStr();
+                const kegVal = String(j.kegiatan || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                const kenVal = String(j.kendala || "-").replace(/"/g, "&quot;");
+
+                window.openDynamicModal(`
+                    <h3 style="font-size:16px; font-weight:900; color:#d97706; margin-bottom:4px;">✏️ Edit Jurnal Harian PKL</h3>
+                    <p style="font-size:11px; color:#475569; margin-bottom:12px;">
+                        Perbaiki isi jurnal harian Anda jika terdapat kesalahan penulisan, lalu tekan <b>Simpan Perubahan</b>.
+                    </p>
+                    <div class="form-group">
+                        <label class="form-label">Tanggal Kegiatan:</label>
+                        <input type="date" id="editJurTanggal" class="form-control" value="${tglVal}">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Uraian Pekerjaan / Kegiatan:</label>
+                        <textarea id="editJurKegiatan" class="form-control" style="height:95px;" placeholder="Tuliskan uraian kegiatan harian Anda...">${kegVal}</textarea>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Kendala &amp; Solusi (Opsional):</label>
+                        <input type="text" id="editJurKendala" class="form-control" value="${kenVal}" placeholder="Contoh: Tidak ada kendala / Lancar">
+                    </div>
+                    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+                        <button type="button" onclick="window.closeDynamicModal()" class="btn-action" style="background:#94a3b8; color:#fff;">Batal</button>
+                        <button type="button" id="btnSimpanEditJurnalSiswa" onclick="window.simpanEditJurnalSiswa(${idx})" class="btn-action btn-amber" style="font-weight:900; padding:10px 16px;">💾 Simpan Perubahan</button>
+                    </div>
+                `);
+            };
+
+            window.simpanEditJurnalSiswa = async function(idx) {
+                const j = (window.cloudState.jurnal || [])[idx];
+                if (!j) return;
+
+                const rawTgl = document.getElementById("editJurTanggal")?.value || window.getTodayLocalWitaStr();
+                const tglBaru = window.normalizeTanggalStr(rawTgl) || window.getTodayLocalWitaStr();
+                const kegiatanBaru = (document.getElementById("editJurKegiatan")?.value || "").trim();
+                const kendalaBaru = (document.getElementById("editJurKendala")?.value || "").trim() || "-";
+
+                if (!kegiatanBaru) {
+                    return window.showModalInfo("Lengkapi Jurnal", "Uraian kegiatan hari ini tidak boleh kosong!");
+                }
+
+                const btn = document.getElementById("btnSimpanEditJurnalSiswa");
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerText = "⏳ Menyimpan...";
+                }
+
+                try {
+                    const oldKey = window.getJurnalRegistryKey(j);
+                    const oldTgl = window.normalizeTanggalStr(j.tanggal, j.id) || tglBaru;
+                    const sKey = window.normalizeTextCompact(j.siswa || "");
+
+                    // Jika tanggal atau isi berubah, tandai key lama agar tidak muncul dobel saat sinkronisasi
+                    if (oldKey) {
+                        window.cloudState.deletedRegistry.jurnalKeys[oldKey] = Date.now();
+                    }
+
+                    j.tanggal = tglBaru;
+                    j.kegiatan = kegiatanBaru;
+                    j.kendala = kendalaBaru;
+                    j.updatedAt = Date.now();
+
+                    // Jika tanggal berubah, hapus baris atomik tanggal lama di Cloud
+                    if (oldTgl !== tglBaru && sKey) {
+                        await window.hapusBarisDiSupabase('app_cloud_db', 'id', 'eq', `juritem_${oldTgl}_${sKey}`).catch(() => {});
+                    }
+
+                    if (typeof window.simpanLogJurnalKhususKeSupabase === 'function') {
+                        await Promise.race([
+                            window.simpanLogJurnalKhususKeSupabase(j).catch(() => false),
+                            new Promise(r => setTimeout(r, 3500))
+                        ]);
+                    }
+                    await window.simpanRegistryPenghapusanKeCloud().catch(() => {});
+                    window.simpanDatabasePersisten(true);
+
+                    if (typeof window.egressCacheClear === 'function') {
+                        window.egressCacheClear("jurnal_");
+                        window.egressCacheClear("q_jurnal_harian");
+                    }
+
+                    window.closeDynamicModal();
+                    window.showModalInfo("Jurnal Berhasil Diperbarui ✏️✅", "Perubahan catatan jurnal harian Anda telah disimpan dan langsung disinkronkan ke seluruh dashboard.");
+                    window.openFeature("jurnal", "Jurnal Harian PKL", true);
+                } catch (err) {
+                    window.showModalInfo("Gagal Memperbarui ⚠️", err?.message || "Silakan coba lagi.");
+                } finally {
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerText = "💾 Simpan Perubahan";
+                    }
+                }
+            };
+
+            // Helper terpusat: Hapus daftar item jurnal secara permanen di Lokal + Cloud Supabase + Registry Global
+            window.hapusDaftarJurnalPermanenLintasEkosistem = async function(itemsToDelete) {
+                if (!Array.isArray(itemsToDelete) || itemsToDelete.length === 0) return 0;
+
+                const nowTs = Date.now();
+                const reg = window.cloudState.deletedRegistry;
+                const datesTouched = new Set();
+                const idSet = new Set();
+                const keySet = new Set();
+
+                itemsToDelete.forEach(j => {
+                    if (!j) return;
+                    const tgl = window.normalizeTanggalStr(j.tanggal || j.tanggal_kegiatan, j.id) || "";
+                    const kFull = window.getJurnalRegistryKey(j);
+                    if (tgl) datesTouched.add(tgl);
+                    if (j.id) {
+                        idSet.add(j.id);
+                        reg.jurnalKeys[j.id] = nowTs;
+                    }
+                    if (kFull) {
+                        keySet.add(kFull);
+                        reg.jurnalKeys[kFull] = nowTs;
+                    }
+                });
+
+                // 1. Hapus dari memori lokal
+                window.cloudState.jurnal = (window.cloudState.jurnal || []).filter(j => {
+                    if (!j) return false;
+                    if (j.id && idSet.has(j.id)) return false;
+                    const k = window.getJurnalRegistryKey(j);
+                    if (k && keySet.has(k)) return false;
+                    return true;
+                });
+
+                // 2. Hapus di Supabase Cloud (jurnal_harian, baris atomik juritem_*, kantong harian jurnal_day_*, jurnal_master_log)
+                const delPromises = [];
+                itemsToDelete.forEach(j => {
+                    if (!j) return;
+                    const tgl = window.normalizeTanggalStr(j.tanggal || j.tanggal_kegiatan, j.id) || "";
+                    const sKey = window.normalizeTextCompact(j.siswa || j.nama_siswa || "");
+                    if (j.id) {
+                        delPromises.push(window.hapusBarisDiSupabase('jurnal_harian', 'id', 'eq', j.id).catch(() => {}));
+                    }
+                    if (tgl && sKey) {
+                        delPromises.push(window.hapusBarisDiSupabase('app_cloud_db', 'id', 'eq', `juritem_${tgl}_${sKey}`).catch(() => {}));
+                    }
+                });
+
+                await Promise.all(delPromises);
+
+                // Perbarui kantong harian tanggal yang terdampak & jurnal_master_log
+                for (const tgl of datesTouched) {
+                    const sisaHari = (window.cloudState.jurnal || []).filter(j => j && window.normalizeTanggalStr(j.tanggal, j.id) === tgl);
+                    await window.upsertPresensiSuperAndal('app_cloud_db', {
+                        id: `jurnal_day_${tgl}`,
+                        payload: { updatedAt: nowTs, tanggal: tgl, jurnal: sisaHari }
+                    }, 'id', 6000).catch(() => {});
+                }
+
+                await window.upsertPresensiSuperAndal('app_cloud_db', {
+                    id: 'jurnal_master_log',
+                    payload: { updatedAt: nowTs, jurnal: window.cloudState.jurnal || [] }
+                }, 'id', 6000).catch(() => {});
+
+                await window.simpanRegistryPenghapusanKeCloud().catch(() => {});
+                window.simpanDatabasePersisten(true);
+
+                if (typeof window.egressCacheClear === 'function') {
+                    window.egressCacheClear("jurnal_");
+                    window.egressCacheClear("q_jurnal_harian");
+                    window.egressCacheClear("pg_jurnal_harian");
+                    window.egressCacheClear("r_app_cloud_db_id_jurnal_day_");
+                }
+                return itemsToDelete.length;
+            };
+
+            // Perkuat hapus 1 jurnal & hapus masal di Dashboard Siswa agar ikut terhapus di Cloud & ekosistem lain
+            window.konfirmasiHapusJurnalSiswa = function(idx) {
+                const j = (window.cloudState.jurnal || [])[idx];
+                if (!j) return;
+                window.showConfirmDialog(
+                    "Hapus Jurnal Harian",
+                    `Yakin ingin menghapus catatan jurnal tanggal <b>${window.normalizeTanggalStr(j.tanggal, j.id) || j.tanggal}</b>?<br><br><i>Jurnal ini akan terhapus permanen dari perangkat Anda, Guru Pembimbing, Mitra Industri, dan Panitia PKL.</i>`,
+                    async () => {
+                        window.showModalInfo("⏳ Menghapus Jurnal...", "Sedang menghapus jurnal dari server Cloud...");
+                        await window.hapusDaftarJurnalPermanenLintasEkosistem([j]);
+                        window.closeModalInfo();
+                        window.showModalInfo("Jurnal Terhapus 🗑️✅", "Catatan jurnal berhasil dihapus dari sistem.");
+                        window.openFeature("jurnal", "Jurnal Harian PKL", true);
+                    }
+                );
+            };
+
+            window.hapusMasalJurnalSiswa = function() {
+                const cbs = document.querySelectorAll('.cb-jurnal-siswa:checked');
+                if (cbs.length === 0) return window.showModalInfo("Pilih Jurnal", "Centang minimal 1 jurnal yang ingin dihapus!");
+                const items = Array.from(cbs).map(c => (window.cloudState.jurnal || [])[parseInt(c.value, 10)]).filter(Boolean);
+                window.showConfirmDialog("Hapus Jurnal Terpilih", `Hapus <b>${items.length} catatan jurnal</b> terpilih secara permanen?`, async () => {
+                    window.showModalInfo("⏳ Menghapus Jurnal...", `Sedang menghapus ${items.length} jurnal dari server Cloud...`);
+                    await window.hapusDaftarJurnalPermanenLintasEkosistem(items);
+                    window.closeModalInfo();
+                    window.showModalInfo("Jurnal Terhapus 🗑️✅", `Sebanyak <b>${items.length} catatan jurnal</b> berhasil dihapus.`);
+                    window.openFeature("jurnal", "Jurnal Harian PKL", true);
+                });
+            };
+
+            // =====================================================================
+            // BAGIAN 2: PANITIA PKL / ADMIN — HAPUS TERPILIH & HAPUS MASAL REKAP JURNAL
+            // =====================================================================
+            const prevRenderRekapJurnalForBulk = window.renderRekapJurnalAdmin;
+            if (typeof prevRenderRekapJurnalForBulk === 'function') {
+                window.renderRekapJurnalAdmin = function() {
+                    window.terapkanRegistryPenghapusanGlobal();
+                    let html = prevRenderRekapJurnalForBulk.apply(this, arguments);
+                    const role = window.cloudState.activeRole || "";
+                    const isPanitiaOrAdmin = (role === 'panitia' || role === 'admin');
+                    const isBelumMode = (window.selectedRekapJurnalViewMode === 'belum');
+
+                    if (!isPanitiaOrAdmin || typeof html !== 'string') return html;
+
+                    // 1. Tambahkan tombol Hapus Terpilih & Hapus Masal Jurnal pada bar tombol atas
+                    const targetBtnStr = `window.cetakPdfRekapJurnalUtuh()`;
+                    const idxBtn = html.indexOf(targetBtnStr);
+                    if (idxBtn !== -1) {
+                        const closeBtnIdx = html.indexOf('</button>', idxBtn);
+                        if (closeBtnIdx !== -1) {
+                            const bulkBtnsHtml = `
+                            ${!isBelumMode ? `<button type="button" onclick="window.hapusTerpilihRekapJurnalAdmin()" class="btn-action btn-red" style="font-size:11px; font-weight:900;">🗑️ Hapus Terpilih</button>` : ''}
+                            <button type="button" onclick="window.bukaModalHapusMasalJurnalAdmin()" class="btn-action" style="background:#991b1b; color:#ffffff; font-size:11px; font-weight:900;">🧹 Hapus Masal Jurnal</button>`;
+                            html = html.substring(0, closeBtnIdx + 9) + bulkBtnsHtml + html.substring(closeBtnIdx + 9);
+                        }
+                    }
+
+                    // 2. Sisipkan checkbox pada setiap baris jurnal jika bukan mode "belum"
+                    if (!isBelumMode && html.includes('<th>No</th>')) {
+                        html = html.replace(
+                            '<th>No</th>',
+                            '<th style="width:36px; text-align:center;"><input type="checkbox" onchange="window.toggleAllCheckboxes(\'rekap-jurnal-admin\', this.checked)" title="Pilih Semua di Halaman Ini"></th><th>No</th>'
+                        );
+
+                        // Ambil ulang urutan listToRender yang sama untuk memetakan kunci unik setiap baris di halaman aktif
+                        const todayStr = window.getTodayLocalWitaStr();
+                        const activeDate = window.selectedRekapJurnalDate || todayStr;
+                        const viewMode = window.selectedRekapJurnalViewMode || "tanggal";
+                        const filterKelas = window.selectedRekapJurnalKelas || "";
+                        const filterIndustri = window.selectedRekapJurnalIndustri || "";
+                        const filterSearch = (window.selectedRekapJurnalSearch || "").toLowerCase().trim();
+                        const pageSize = window.REKAP_PAGE_SIZE || 25;
+                        const allJurnal = Array.isArray(window.cloudState.jurnal) ? window.cloudState.jurnal : [];
+
+                        let listRef = (viewMode === "semua")
+                            ? [...allJurnal].sort((a, b) => (window.normalizeTanggalStr(b.tanggal, b.id) || '').localeCompare(window.normalizeTanggalStr(a.tanggal, a.id) || ''))
+                            : allJurnal.filter(j => j && window.normalizeTanggalStr(j.tanggal, j.id) === activeDate).sort((a, b) => (a.siswa || '').localeCompare(b.siswa || ''));
+
+                        listRef = listRef.filter(j => {
+                            const info = window.getStudentPlacementInfo(j.siswa);
+                            const klsVal = window.normalisasiKodeKelas((j.kelas && j.kelas !== '-') ? j.kelas : (info.kelas || '-'));
+                            const indVal = (j.industri && j.industri !== '-' && j.industri !== 'DUDI Mitra') ? j.industri : (info.industri || '-');
+                            if (filterKelas && klsVal !== filterKelas) return false;
+                            if (filterIndustri && !window.isIndustriMatch(indVal, filterIndustri) && indVal !== filterIndustri) return false;
+                            if (filterSearch && !String(j.siswa || '').toLowerCase().includes(filterSearch)) return false;
+                            return true;
+                        });
+
+                        const currentPage = Math.max(1, window.rekapJurnalPage || 1);
+                        const startIdx = (currentPage - 1) * pageSize;
+                        const pagedItems = listRef.slice(startIdx, startIdx + pageSize);
+
+                        let rowCursor = 0;
+                        const tbodyStart = html.indexOf('<tbody>');
+                        const tbodyEnd = html.indexOf('</tbody>');
+                        if (tbodyStart !== -1 && tbodyEnd !== -1 && pagedItems.length > 0) {
+                            const tbodyStr = html.substring(tbodyStart, tbodyEnd);
+                            const updatedTbody = tbodyStr.replace(/<tr>\s*<td>(\d+)<\/td>/g, (match, noStr) => {
+                                const item = pagedItems[rowCursor++];
+                                if (!item) return match;
+                                const origIdx = (window.cloudState.jurnal || []).indexOf(item);
+                                return `<tr><td style="text-align:center;"><input type="checkbox" class="cb-rekap-jurnal-admin" value="${origIdx}"></td><td>${noStr}</td>`;
+                            });
+                            html = html.substring(0, tbodyStart) + updatedTbody + html.substring(tbodyEnd);
+                        }
+                    }
+
+                    return html;
+                };
+            }
+
+            window.hapusTerpilihRekapJurnalAdmin = function() {
+                const cbs = document.querySelectorAll('.cb-rekap-jurnal-admin:checked');
+                if (cbs.length === 0) {
+                    return window.showModalInfo("Pilih Jurnal", "Centang minimal 1 baris jurnal pada tabel terlebih dahulu, atau gunakan tombol <b>🧹 Hapus Masal Jurnal</b>.");
+                }
+                const items = Array.from(cbs).map(c => (window.cloudState.jurnal || [])[parseInt(c.value, 10)]).filter(Boolean);
+                window.showConfirmDialog(
+                    "Hapus Jurnal Terpilih (Semua Ekosistem)",
+                    `Yakin ingin menghapus <b>${items.length} catatan jurnal</b> terpilih?<br><br><span style="color:#dc2626; font-weight:800;">⚠️ Jurnal terpilih akan otomatis terhapus di Dashboard Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL.</span>`,
+                    async () => {
+                        window.showModalInfo("⏳ Menghapus Jurnal...", `Sedang menghapus ${items.length} catatan jurnal di seluruh ekosistem...`);
+                        await window.hapusDaftarJurnalPermanenLintasEkosistem(items);
+                        window.closeModalInfo();
+                        window.showModalInfo("Berhasil Dihapus 🗑️✅", `Sebanyak <b>${items.length} catatan jurnal</b> telah terhapus permanen di seluruh dashboard ekosistem.`);
+                        window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+                    }
+                );
+            };
+
+            window.bukaModalHapusMasalJurnalAdmin = function() {
+                const activeDate = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                const totalSemua = (window.cloudState.jurnal || []).length;
+                const totalTanggal = (window.cloudState.jurnal || []).filter(j => j && window.normalizeTanggalStr(j.tanggal, j.id) === activeDate).length;
+
+                window.openDynamicModal(`
+                    <h3 style="font-size:16px; font-weight:900; color:#dc2626; margin-bottom:6px;">🧹 Hapus Masal Jurnal Siswa PKL</h3>
+                    <p style="font-size:11.5px; color:#475569; margin-bottom:14px; line-height:1.5;">
+                        Pilih cakupan penghapusan masal di bawah ini. Seluruh jurnal yang dihapus akan <b>otomatis terhapus di semua dashboard ekosistem</b> (Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL).
+                    </p>
+                    <div style="display:flex; flex-direction:column; gap:10px;">
+                        <button type="button" onclick="window.closeDynamicModal(); window.konfirmasiEksekusiHapusMasalJurnal('tanggal', '${activeDate}')" class="btn-action btn-amber" style="padding:12px 14px; font-size:12px; font-weight:900; border-radius:12px; text-align:left;">
+                            📅 Hapus Semua Jurnal Tanggal ${activeDate} (${totalTanggal} Catatan)
+                        </button>
+                        <button type="button" onclick="window.closeDynamicModal(); window.konfirmasiEksekusiHapusMasalJurnal('semua', '')" class="btn-action btn-red" style="padding:12px 14px; font-size:12px; font-weight:900; border-radius:12px; text-align:left;">
+                            🔥 Hapus SEMUA Riwayat Jurnal PKL Seluruh Tanggal (${totalSemua} Catatan)
+                        </button>
+                        <button type="button" onclick="window.closeDynamicModal()" class="btn-action" style="background:#e2e8f0; color:#475569; padding:9px; font-size:11.5px; border-radius:10px;">
+                            Batal
+                        </button>
+                    </div>
+                `);
+            };
+
+            window.konfirmasiEksekusiHapusMasalJurnal = function(scope, targetDate) {
+                const pesan = (scope === 'semua')
+                    ? `Anda akan menghapus <b>SELURUH riwayat jurnal harian PKL dari semua tanggal</b>.<br><br><span style="color:#dc2626; font-weight:900;">⚠️ Tindakan ini akan langsung membersihkan riwayat jurnal di Dashboard Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL!</span>`
+                    : `Anda akan menghapus <b>seluruh jurnal siswa pada tanggal ${targetDate}</b> di semua dashboard ekosistem.`;
+
+                window.showConfirmDialog("Konfirmasi Hapus Masal Jurnal", pesan, async () => {
+                    window.showModalInfo("⏳ Menghapus Masal Jurnal...", "Sedang membersihkan seluruh data jurnal di server Cloud & semua ekosistem. Mohon tunggu...");
+                    const nowTs = Date.now();
+                    const reg = window.cloudState.deletedRegistry;
+
+                    try {
+                        if (scope === 'semua') {
+                            reg.jurnalPurgeAllBefore = nowTs;
+                            window.cloudState.jurnal = [];
+                            window.cloudState.jurnalStempelMap = {};
+                            window.cloudState.jurnalGuruSahMap = {};
+                            try {
+                                localStorage.removeItem("SIP_PKL_STEMPEL_JURNAL_MAP");
+                                localStorage.removeItem("SIP_PKL_GURU_SAH_JURNAL_MAP");
+                            } catch (e) {}
+
+                            await Promise.all([
+                                window.hapusBarisDiSupabase('jurnal_harian', 'id', 'neq', '__never__').catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', 'juritem_%').catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', 'jurnal_day_%').catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: 'jurnal_master_log',
+                                    payload: { updatedAt: nowTs, jurnal: [] }
+                                }, 'id', 7000).catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: 'jurnal_stempel_industri_map',
+                                    payload: { updatedAt: nowTs, stempelMap: {}, guruSahMap: {} }
+                                }, 'id', 7000).catch(() => {})
+                            ]);
+                        } else {
+                            reg.jurnalPurgedDates[targetDate] = nowTs;
+                            window.cloudState.jurnal = (window.cloudState.jurnal || []).filter(j =>
+                                j && window.normalizeTanggalStr(j.tanggal, j.id) !== targetDate
+                            );
+
+                            await Promise.all([
+                                window.hapusBarisDiSupabase('jurnal_harian', 'tanggal_kegiatan', 'eq', targetDate).catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', `juritem_${targetDate}_%`).catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: `jurnal_day_${targetDate}`,
+                                    payload: { updatedAt: nowTs, tanggal: targetDate, jurnal: [] }
+                                }, 'id', 7000).catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: 'jurnal_master_log',
+                                    payload: { updatedAt: nowTs, jurnal: window.cloudState.jurnal || [] }
+                                }, 'id', 7000).catch(() => {})
+                            ]);
+                        }
+
+                        await window.simpanRegistryPenghapusanKeCloud().catch(() => {});
+                        window.simpanDatabasePersisten(true);
+
+                        if (typeof window.egressCacheClear === 'function') {
+                            window.egressCacheClear("jurnal_");
+                            window.egressCacheClear("q_jurnal_harian");
+                            window.egressCacheClear("pg_jurnal_harian");
+                            window.egressCacheClear("r_app_cloud_db_id_jurnal_day_");
+                        }
+
+                        window.closeModalInfo();
+                        window.showModalInfo(
+                            "Hapus Masal Jurnal Berhasil 🧹✅",
+                            scope === 'semua'
+                                ? "Seluruh riwayat jurnal siswa PKL telah berhasil dihapus permanen dan otomatis terhapus di semua dashboard ekosistem."
+                                : `Seluruh jurnal siswa pada tanggal <b>${targetDate}</b> telah berhasil dihapus permanen di semua dashboard ekosistem.`
+                        );
+                        window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+                    } catch (err) {
+                        window.closeModalInfo();
+                        window.showModalInfo("Kendala Hapus Masal ⚠️", err?.message || "Terjadi kendala saat menghapus data.");
+                    }
+                });
+            };
+
+            // =====================================================================
+            // BAGIAN 3: PANITIA PKL / ADMIN — HAPUS TERPILIH & HAPUS MASAL REKAP PRESENSI
+            // =====================================================================
+            const prevRenderRekapPresensiForBulk = window.renderRekapPresensiMasukPulang;
+            if (typeof prevRenderRekapPresensiForBulk === 'function') {
+                window.renderRekapPresensiMasukPulang = function() {
+                    window.terapkanRegistryPenghapusanGlobal();
+                    let html = prevRenderRekapPresensiForBulk.apply(this, arguments);
+                    const role = window.cloudState.activeRole || "";
+                    const isPanitiaOrAdmin = (role === 'panitia' || role === 'admin');
+                    const isBelumMode = (window.selectedRekapPresensiViewMode === 'belum');
+
+                    if (!isPanitiaOrAdmin || typeof html !== 'string') return html;
+
+                    // 1. Tambahkan tombol Hapus Terpilih & Hapus Masal Presensi pada bar kontrol bawah/atas
+                    const markerRefresh = `onclick="window.segarkanDataPresensiDariCloud()"`;
+                    const idxRef = html.indexOf(markerRefresh);
+                    if (idxRef !== -1) {
+                        const btnOpenIdx = html.lastIndexOf('<button', idxRef);
+                        if (btnOpenIdx !== -1) {
+                            const bulkPresensiBtns = `
+                            ${!isBelumMode ? `<button type="button" onclick="window.hapusTerpilihRekapPresensiAdmin()" class="btn-action btn-red" style="padding:6px 12px; font-size:11px; font-weight:900;">🗑️ Hapus Terpilih</button>` : ''}
+                            <button type="button" onclick="window.bukaModalHapusMasalPresensiAdmin()" class="btn-action" style="background:#991b1b; color:#ffffff; padding:6px 12px; font-size:11px; font-weight:900;">🧹 Hapus Masal Presensi</button>\n`;
+                            html = html.substring(0, btnOpenIdx) + bulkPresensiBtns + html.substring(btnOpenIdx);
+                        }
+                    }
+
+                    // 2. Sisipkan checkbox pada setiap baris presensi jika bukan mode "belum"
+                    if (!isBelumMode && html.includes('<th>No</th>')) {
+                        html = html.replace(
+                            '<th>No</th>',
+                            '<th style="width:36px; text-align:center;"><input type="checkbox" onchange="window.toggleAllCheckboxes(\'rekap-presensi-admin\', this.checked)" title="Pilih Semua di Halaman Ini"></th><th>No</th>'
+                        );
+
+                        const tbodyStart = html.indexOf('<tbody>');
+                        const tbodyEnd = html.indexOf('</tbody>');
+                        if (tbodyStart !== -1 && tbodyEnd !== -1) {
+                            const tbodyStr = html.substring(tbodyStart, tbodyEnd);
+                            // Ekstrak nama & tanggal langsung dari tiap baris <tr> yang sudah dirender agar 100% akurat
+                            const updatedTbody = tbodyStr.replace(
+                                /<tr>\s*<td>(\d+)<\/td>\s*<td><b>([^<]+)<\/b>[\s\S]*?<\/td>\s*<td>[\s\S]*?<\/td>\s*<td><b>(\d{4}-\d{2}-\d{2})<\/b><\/td>/g,
+                                (match, noStr, namaStr, tglStr) => {
+                                    const valKey = `${tglStr}|||${namaStr.replace(/"/g, '&quot;')}`;
+                                    return match.replace(
+                                        `<tr>`,
+                                        `<tr><td style="text-align:center;"><input type="checkbox" class="cb-rekap-presensi-admin" value="${valKey}"></td>`
+                                    );
+                                }
+                            );
+                            html = html.substring(0, tbodyStart) + updatedTbody + html.substring(tbodyEnd);
+                        }
+                    }
+
+                    return html;
+                };
+            }
+
+            // Helper hapus pasangan presensi terpilih (Masuk & Pulang) secara permanen di semua ekosistem
+            window.hapusTerpilihRekapPresensiAdmin = function() {
+                const cbs = document.querySelectorAll('.cb-rekap-presensi-admin:checked');
+                if (cbs.length === 0) {
+                    return window.showModalInfo("Pilih Data Presensi", "Centang minimal 1 baris presensi siswa pada tabel terlebih dahulu, atau gunakan tombol <b>🧹 Hapus Masal Presensi</b>.");
+                }
+                const selectedPairs = Array.from(cbs).map(c => {
+                    const [tgl, nama] = String(c.value || "").split("|||");
+                    return { tgl: (tgl || "").trim(), nama: (nama || "").trim() };
+                }).filter(p => p.tgl && p.nama);
+
+                window.showConfirmDialog(
+                    "Hapus Presensi Terpilih (Semua Ekosistem)",
+                    `Yakin ingin menghapus <b>${selectedPairs.length} baris presensi siswa</b> terpilih (termasuk catatan Masuk &amp; Pulang)?<br><br><span style="color:#dc2626; font-weight:800;">⚠️ Riwayat presensi ini akan otomatis terhapus di Dashboard Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL.</span>`,
+                    async () => {
+                        window.showModalInfo("⏳ Menghapus Presensi...", `Sedang menghapus ${selectedPairs.length} data presensi di seluruh ekosistem...`);
+                        const nowTs = Date.now();
+                        const reg = window.cloudState.deletedRegistry;
+                        const datesTouched = new Set();
+                        const delPromises = [];
+
+                        selectedPairs.forEach(pair => {
+                            const sKey = window.normalizeTextCompact(pair.nama);
+                            datesTouched.add(pair.tgl);
+                            reg.absensiKeys[`${pair.tgl}_${sKey}`] = nowTs;
+                            reg.absensiKeys[`${pair.tgl}_${sKey}_Masuk`] = nowTs;
+                            reg.absensiKeys[`${pair.tgl}_${sKey}_Pulang`] = nowTs;
+
+                            delPromises.push(window.hapusBarisDiSupabase('riwayat_presensi', 'id', 'eq', `rp_${pair.tgl}_${sKey}`).catch(() => {}));
+                            delPromises.push(window.hapusBarisDiSupabase('app_cloud_db', 'id', 'eq', `absitem_${pair.tgl}_${sKey}_Masuk`).catch(() => {}));
+                            delPromises.push(window.hapusBarisDiSupabase('app_cloud_db', 'id', 'eq', `absitem_${pair.tgl}_${sKey}_Pulang`).catch(() => {}));
+                        });
+
+                        // Hapus dari memori lokal
+                        window.cloudState.absensi = (window.cloudState.absensi || []).filter(a => {
+                            if (!a) return false;
+                            const aTgl = window.normalizeTanggalStr(a.tanggal, a.id);
+                            return !selectedPairs.some(p => p.tgl === aTgl && window.isNameMatch(a.nama, p.nama));
+                        });
+
+                        await Promise.all(delPromises);
+
+                        for (const tgl of datesTouched) {
+                            const sisaHari = (window.cloudState.absensi || []).filter(a => a && window.normalizeTanggalStr(a.tanggal, a.id) === tgl);
+                            await window.upsertPresensiSuperAndal('app_cloud_db', {
+                                id: `absensi_day_${tgl}`,
+                                payload: { updatedAt: nowTs, tanggal: tgl, absensi: sisaHari }
+                            }, 'id', 6000).catch(() => {});
+                        }
+
+                        await window.upsertPresensiSuperAndal('app_cloud_db', {
+                            id: 'absensi_master_log',
+                            payload: { updatedAt: nowTs, absensi: window.cloudState.absensi || [] }
+                        }, 'id', 6000).catch(() => {});
+
+                        await window.simpanRegistryPenghapusanKeCloud().catch(() => {});
+                        window.terapkanRegistryPenghapusanGlobal();
+                        window.simpanDatabasePersisten(true);
+
+                        if (typeof window.egressCacheClear === 'function') {
+                            window.egressCacheClear("presensi_");
+                            window.egressCacheClear("q_riwayat_presensi");
+                            window.egressCacheClear("pg_riwayat_presensi");
+                            window.egressCacheClear("r_app_cloud_db_id_absensi_day_");
+                        }
+
+                        window.closeModalInfo();
+                        window.showModalInfo("Presensi Terhapus 🗑️✅", `Sebanyak <b>${selectedPairs.length} baris presensi siswa</b> berhasil dihapus permanen di semua dashboard ekosistem.`);
+                        window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+                    }
+                );
+            };
+
+            window.bukaModalHapusMasalPresensiAdmin = function() {
+                const activeDate = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                const totalSemua = (window.cloudState.absensi || []).length;
+                const totalTanggal = (window.cloudState.absensi || []).filter(a => a && window.normalizeTanggalStr(a.tanggal, a.id) === activeDate).length;
+
+                window.openDynamicModal(`
+                    <h3 style="font-size:16px; font-weight:900; color:#dc2626; margin-bottom:6px;">🧹 Hapus Masal Presensi Masuk &amp; Pulang</h3>
+                    <p style="font-size:11.5px; color:#475569; margin-bottom:14px; line-height:1.5;">
+                        Pilih cakupan penghapusan masal di bawah ini. Seluruh data presensi yang dihapus akan <b>otomatis terhapus di semua dashboard ekosistem</b> (Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL).
+                    </p>
+                    <div style="display:flex; flex-direction:column; gap:10px;">
+                        <button type="button" onclick="window.closeDynamicModal(); window.konfirmasiEksekusiHapusMasalPresensi('tanggal', '${activeDate}')" class="btn-action btn-amber" style="padding:12px 14px; font-size:12px; font-weight:900; border-radius:12px; text-align:left;">
+                            📅 Hapus Semua Presensi Tanggal ${activeDate} (${totalTanggal} Log)
+                        </button>
+                        <button type="button" onclick="window.closeDynamicModal(); window.konfirmasiEksekusiHapusMasalPresensi('semua', '')" class="btn-action btn-red" style="padding:12px 14px; font-size:12px; font-weight:900; border-radius:12px; text-align:left;">
+                            🔥 Hapus SEMUA Riwayat Presensi Seluruh Tanggal (${totalSemua} Log)
+                        </button>
+                        <button type="button" onclick="window.closeDynamicModal()" class="btn-action" style="background:#e2e8f0; color:#475569; padding:9px; font-size:11.5px; border-radius:10px;">
+                            Batal
+                        </button>
+                    </div>
+                `);
+            };
+
+            window.konfirmasiEksekusiHapusMasalPresensi = function(scope, targetDate) {
+                const pesan = (scope === 'semua')
+                    ? `Anda akan menghapus <b>SELURUH riwayat presensi masuk &amp; pulang dari semua tanggal</b>.<br><br><span style="color:#dc2626; font-weight:900;">⚠️ Tindakan ini akan otomatis menghapus semua riwayat presensi di Dashboard Siswa, Guru Pembimbing, Mitra Industri, Orang Tua, Kepala Sekolah, dan Panitia PKL!</span>`
+                    : `Anda akan menghapus <b>seluruh data presensi masuk &amp; pulang pada tanggal ${targetDate}</b> di semua dashboard ekosistem.`;
+
+                window.showConfirmDialog("Konfirmasi Hapus Masal Presensi", pesan, async () => {
+                    window.showModalInfo("⏳ Menghapus Masal Presensi...", "Sedang membersihkan seluruh data presensi di server Cloud & semua ekosistem. Mohon tunggu...");
+                    const nowTs = Date.now();
+                    const reg = window.cloudState.deletedRegistry;
+
+                    try {
+                        if (scope === 'semua') {
+                            reg.absensiPurgeAllBefore = nowTs;
+                            window.cloudState.absensi = [];
+
+                            await Promise.all([
+                                window.hapusBarisDiSupabase('riwayat_presensi', 'id', 'neq', '__never__').catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', 'absitem_%').catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', 'absensi_day_%').catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: 'absensi_master_log',
+                                    payload: { updatedAt: nowTs, absensi: [] }
+                                }, 'id', 7000).catch(() => {})
+                            ]);
+                        } else {
+                            reg.absensiPurgedDates[targetDate] = nowTs;
+                            window.cloudState.absensi = (window.cloudState.absensi || []).filter(a =>
+                                a && window.normalizeTanggalStr(a.tanggal, a.id) !== targetDate
+                            );
+
+                            await Promise.all([
+                                window.hapusBarisDiSupabase('riwayat_presensi', 'tanggal_siklus', 'eq', targetDate).catch(() => {}),
+                                window.hapusBarisDiSupabase('app_cloud_db', 'id', 'like', `absitem_${targetDate}_%`).catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: `absensi_day_${targetDate}`,
+                                    payload: { updatedAt: nowTs, tanggal: targetDate, absensi: [] }
+                                }, 'id', 7000).catch(() => {}),
+                                window.upsertPresensiSuperAndal('app_cloud_db', {
+                                    id: 'absensi_master_log',
+                                    payload: { updatedAt: nowTs, absensi: window.cloudState.absensi || [] }
+                                }, 'id', 7000).catch(() => {})
+                            ]);
+                        }
+
+                        await window.simpanRegistryPenghapusanKeCloud().catch(() => {});
+                        window.terapkanRegistryPenghapusanGlobal();
+                        window.simpanDatabasePersisten(true);
+
+                        if (typeof window.egressCacheClear === 'function') {
+                            window.egressCacheClear("presensi_");
+                            window.egressCacheClear("q_riwayat_presensi");
+                            window.egressCacheClear("pg_riwayat_presensi");
+                            window.egressCacheClear("r_app_cloud_db_id_absensi_day_");
+                        }
+
+                        window.closeModalInfo();
+                        window.showModalInfo(
+                            "Hapus Masal Presensi Berhasil 🧹✅",
+                            scope === 'semua'
+                                ? "Seluruh riwayat presensi masuk &amp; pulang telah berhasil dihapus permanen dan otomatis terhapus di semua dashboard ekosistem."
+                                : `Seluruh data presensi pada tanggal <b>${targetDate}</b> telah berhasil dihapus permanen di semua dashboard ekosistem.`
+                        );
+                        window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+                    } catch (err) {
+                        window.closeModalInfo();
+                        window.showModalInfo("Kendala Hapus Masal ⚠️", err?.message || "Terjadi kendala saat menghapus data.");
+                    }
+                });
+            };
+
+            // Sinkronkan registry penghapusan saat halaman dibuka
+            setTimeout(() => {
+                window.tarikRegistryPenghapusanDariCloud(false).catch(() => {});
+            }, 1400);
         })();
         
     </script>
