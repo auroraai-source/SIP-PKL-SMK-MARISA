@@ -20695,23 +20695,9 @@
                     window.isAbsensiMilikSiswa(a, namaResmi, nisResmi)
                 );
 
-                // Resolve foto thumbnail dari cache / URL untuk kartu status bawah
+                // Foto tidak diunduh otomatis saat halaman dimuat (hanya diunduh on-demand saat ikon kamera diklik)
                 const fotoMasukRaw = absenMasuk ? (absenMasuk.foto_url || absenMasuk.foto_selfie || "") : "";
                 const fotoPulangRaw = absenPulang ? (absenPulang.foto_url || absenPulang.foto_selfie || "") : "";
-
-                // Jadwalkan pemuatan thumbnail foto jika berupa #cloud_img=
-                setTimeout(async () => {
-                    if (fotoMasukRaw) {
-                        const urlM = await window.resolveCloudImageUrl(fotoMasukRaw).catch(() => "");
-                        const elM = document.getElementById("hubThumbMasukImg");
-                        if (elM && urlM) { elM.src = urlM; elM.style.display = "block"; }
-                    }
-                    if (fotoPulangRaw) {
-                        const urlP = await window.resolveCloudImageUrl(fotoPulangRaw).catch(() => "");
-                        const elP = document.getElementById("hubThumbPulangImg");
-                        if (elP && urlP) { elP.src = urlP; elP.style.display = "block"; }
-                    }
-                }, 80);
 
                 const safeNama = String(namaResmi).replace(/'/g, "\\'");
                 const safeFotoM = String(fotoMasukRaw).replace(/'/g, "\\'");
@@ -20833,9 +20819,8 @@
 
                         <!-- Baris Datang -->
                         <div onclick="${absenMasuk ? `window.bukaFotoBuktiPresensi('${safeFotoM}', '${safeNama}', 'Masuk', '${todayStr}', '${absenMasuk.jam}')` : `window.bukaLayarPetaPresensiReguler('Masuk')`}" style="display:flex; align-items:center; gap:12px; padding:8px; border-radius:14px; background:#ffffff; border:1px solid #e2e8f0; margin-bottom:10px; cursor:pointer;">
-                            <div style="width:52px; height:52px; border-radius:12px; background:#cbd5e1; overflow:hidden; flex-shrink:0; display:flex; align-items:center; justify-content:center; position:relative;">
-                                <img id="hubThumbMasukImg" src="${fotoMasukRaw && !fotoMasukRaw.includes('#cloud_img=') ? fotoMasukRaw : ''}" alt="Selfie Masuk" style="width:100%; height:100%; object-fit:cover; display:${fotoMasukRaw && !fotoMasukRaw.includes('#cloud_img=') ? 'block' : 'none'};" onerror="this.style.display='none';">
-                                ${!absenMasuk ? '<span style="font-size:20px; color:#64748b;">📷</span>' : ''}
+                            <div style="width:52px; height:52px; border-radius:12px; background:#e0f2fe; border:1px solid #bae6fd; overflow:hidden; flex-shrink:0; display:flex; align-items:center; justify-content:center; position:relative;">
+                                <span style="font-size:22px; color:#0284c7;" title="${absenMasuk ? 'Klik untuk melihat foto absen datang' : 'Belum presensi datang'}">📷</span>
                             </div>
                             <div style="flex:1; min-width:0;">
                                 <div style="font-size:13.5px; font-weight:900; color:#0f172a;">Datang</div>
@@ -20851,9 +20836,8 @@
 
                         <!-- Baris Pulang -->
                         <div onclick="${absenPulang ? `window.bukaFotoBuktiPresensi('${safeFotoP}', '${safeNama}', 'Pulang', '${todayStr}', '${absenPulang.jam}')` : `window.bukaLayarPetaPresensiReguler('Pulang')`}" style="display:flex; align-items:center; gap:12px; padding:8px; border-radius:14px; background:#ffffff; border:1px solid #e2e8f0; cursor:pointer;">
-                            <div style="width:52px; height:52px; border-radius:12px; background:#cbd5e1; overflow:hidden; flex-shrink:0; display:flex; align-items:center; justify-content:center; position:relative;">
-                                <img id="hubThumbPulangImg" src="${fotoPulangRaw && !fotoPulangRaw.includes('#cloud_img=') ? fotoPulangRaw : ''}" alt="Selfie Pulang" style="width:100%; height:100%; object-fit:cover; display:${fotoPulangRaw && !fotoPulangRaw.includes('#cloud_img=') ? 'block' : 'none'};" onerror="this.style.display='none';">
-                                ${!absenPulang ? '<span style="font-size:20px; color:#64748b;">🚪</span>' : ''}
+                            <div style="width:52px; height:52px; border-radius:12px; background:#e0f2fe; border:1px solid #bae6fd; overflow:hidden; flex-shrink:0; display:flex; align-items:center; justify-content:center; position:relative;">
+                                <span style="font-size:22px; color:#0284c7;" title="${absenPulang ? 'Klik untuk melihat foto absen pulang' : 'Belum presensi pulang'}">📷</span>
                             </div>
                             <div style="flex:1; min-width:0;">
                                 <div style="font-size:13.5px; font-weight:900; color:#0f172a;">Pulang</div>
@@ -24185,6 +24169,588 @@
             setTimeout(() => {
                 window.tarikRegistryPenghapusanDariCloud(false).catch(() => {});
             }, 1400);
+        })();
+
+        // =========================================================================
+        // MODUL TERARAH: OPTIMASI QUERY REKAP 121 SISWA & CACHE SESSIONSTORAGE (TTL 5 MENIT)
+        // - Hanya memperbarui logika query & cache (UI, warna, dan struktur menu tetap utuh)
+        // - Query riwayat_presensi 1 tanggal aktif memakai .limit(200) & kolom ringkas (tanpa foto Base64)
+        // - Guard isFetching mencegah request kembar / pemanggilan berulang saat pindah tab
+        // - Penanganan error bersih dengan try/catch tanpa auto-retry loop
+        // =========================================================================
+        (function() {
+            const CACHE_TTL_5M_MS = 5 * 60 * 1000; // 5 menit
+            const CACHE_PREFIX = "SIP_CACHE_5M_";
+
+            // Kolom ringkas yang benar-benar tampil di tabel rekap (tanpa select('*') & tanpa kolom foto Base64)
+            const REKAP_PRESENSI_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang,nama_lokasi_absen,status_validasi_lokasi,alasan_presensi";
+            const REKAP_PRESENSI_BASE_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang";
+            const REKAP_JURNAL_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_kegiatan,uraian_kegiatan,kendala,status_validasi";
+            const REKAP_JURNAL_BASE_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,tanggal_kegiatan,uraian_kegiatan,kendala,status_validasi";
+
+            // Pastikan 1 halaman rekap dapat menampilkan seluruh 121 siswa secara utuh dalam 1 kali muat
+            window.REKAP_PAGE_SIZE = 200;
+
+            // State cache memori + guard isFetching per kunci query
+            window._sip5mMemCache = window._sip5mMemCache || {};
+            window._sipIsFetchingMap = window._sipIsFetchingMap || {};
+
+            // 1. Pembungkus Cache sessionStorage (TTL 5 Menit) + Guard isFetching
+            window.sipSessionCacheGet = function(key, ttlMs = CACHE_TTL_5M_MS) {
+                try {
+                    const now = Date.now();
+                    const mem = window._sip5mMemCache[key];
+                    if (mem && (now - mem.ts) < ttlMs) return { hit: true, val: mem.val };
+
+                    const raw = sessionStorage.getItem(CACHE_PREFIX + key);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && (now - parsed.ts) < ttlMs) {
+                            window._sip5mMemCache[key] = parsed;
+                            return { hit: true, val: parsed.val };
+                        }
+                    }
+                } catch (e) {}
+                return { hit: false, val: null };
+            };
+
+            window.sipSessionCacheSet = function(key, val) {
+                try {
+                    const entry = { ts: Date.now(), val: val };
+                    window._sip5mMemCache[key] = entry;
+                    const serialized = JSON.stringify(entry);
+                    // Hindari memenuhi kuota sessionStorage jika payload terlalu besar
+                    if (serialized.length < 400000) {
+                        sessionStorage.setItem(CACHE_PREFIX + key, serialized);
+                    }
+                } catch (e) {}
+            };
+
+            window.sipSessionCacheClear = function(prefix = "") {
+                try {
+                    Object.keys(window._sip5mMemCache).forEach(k => {
+                        if (!prefix || k.startsWith(prefix)) delete window._sip5mMemCache[k];
+                    });
+                    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+                        const sk = sessionStorage.key(i);
+                        if (sk && sk.startsWith(CACHE_PREFIX + prefix)) {
+                            sessionStorage.removeItem(sk);
+                        }
+                    }
+                    if (typeof window.egressCacheClear === 'function') {
+                        window.egressCacheClear(prefix);
+                    }
+                } catch (e) {}
+            };
+
+            /**
+             * Pembungkus utama untuk setiap call Supabase:
+             * - Menggunakan cache sessionStorage (TTL 5 menit) jika belum kedaluwarsa
+             * - Menggunakan guard isFetching agar tidak ada request kembar yang berjalan bersamaan
+             * - Menangani error dengan try/catch bersih tanpa auto-retry berulang
+             */
+            window.sipFetchWithCacheAndGuard = async function(cacheKey, fetcherFn, options = {}) {
+                const ttlMs = options.ttlMs || CACHE_TTL_5M_MS;
+                const force = !!options.force;
+
+                if (!force) {
+                    const cached = window.sipSessionCacheGet(cacheKey, ttlMs);
+                    if (cached.hit) return cached.val;
+                }
+
+                // Guard isFetching: jika request dengan kunci yang sama sedang berjalan, tunggu hasil yang sedang aktif
+                if (window._sipIsFetchingMap[cacheKey]) {
+                    return window._sipIsFetchingMap[cacheKey];
+                }
+
+                const taskPromise = (async () => {
+                    try {
+                        const result = await fetcherFn();
+                        if (result !== null && result !== undefined) {
+                            window.sipSessionCacheSet(cacheKey, result);
+                        }
+                        return result;
+                    } catch (err) {
+                        console.warn(`[SIP-PKL CacheGuard] Gagal memuat ${cacheKey}:`, err?.message || err);
+                        return null;
+                    } finally {
+                        delete window._sipIsFetchingMap[cacheKey];
+                    }
+                })();
+
+                window._sipIsFetchingMap[cacheKey] = taskPromise;
+                return taskPromise;
+            };
+
+            // 2. Sanitasi directRestGetQuery & directRestFetchRow dengan Cache 5 Menit + Guard isFetching (tanpa retry loop)
+            const prevDirectRestGetQuery = window.directRestGetQuery;
+            window.directRestGetQuery = async function(queryPath) {
+                if (!queryPath || typeof queryPath !== 'string') return null;
+                let cleanPath = queryPath;
+                if (cleanPath.startsWith("riwayat_presensi?")) {
+                    cleanPath = cleanPath.replace("select=*", "select=" + REKAP_PRESENSI_COLS);
+                    if (!cleanPath.includes("select=")) cleanPath += "&select=" + REKAP_PRESENSI_COLS;
+                } else if (cleanPath.startsWith("jurnal_harian?")) {
+                    cleanPath = cleanPath.replace("select=*", "select=" + REKAP_JURNAL_COLS);
+                    if (!cleanPath.includes("select=")) cleanPath += "&select=" + REKAP_JURNAL_COLS;
+                }
+
+                const bypass = !!window._egressBypassCache;
+                return window.sipFetchWithCacheAndGuard(
+                    `rest_get_${cleanPath}`,
+                    async () => {
+                        if (typeof prevDirectRestGetQuery === 'function') {
+                            return await prevDirectRestGetQuery.call(window, cleanPath);
+                        }
+                        return null;
+                    },
+                    { ttlMs: CACHE_TTL_5M_MS, force: bypass }
+                );
+            };
+
+            const prevDirectRestFetchRow = window.directRestFetchRow;
+            window.directRestFetchRow = async function(tableName, idColumn, idValue) {
+                const bypass = !!window._egressBypassCache;
+                return window.sipFetchWithCacheAndGuard(
+                    `rest_row_${tableName}_${idColumn}_${idValue}`,
+                    async () => {
+                        if (typeof prevDirectRestFetchRow === 'function') {
+                            return await prevDirectRestFetchRow.call(window, tableName, idColumn, idValue);
+                        }
+                        return null;
+                    },
+                    { ttlMs: CACHE_TTL_5M_MS, force: bypass }
+                );
+            };
+
+            // 3. Query Rekap Presensi Khusus 1 Tanggal Aktif (.limit(200), Kolom Ringkas, Cocokkan 121 Siswa di Frontend)
+            window.tarikLengkapPresensiUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
+                if (!tgl) return 0;
+
+                const cacheKey = `rekap_presensi_${tgl}`;
+                const prevLen = (window.cloudState.absensi || []).length;
+
+                const result = await window.sipFetchWithCacheAndGuard(
+                    cacheKey,
+                    async () => {
+                        if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                            window.inisialisasiSupabaseClient();
+                        }
+
+                        const collected = [];
+
+                        // A. Query utama tabel riwayat_presensi: 1 tanggal aktif (tanggal_siklus), .limit(200), kolom ringkas tanpa foto Base64
+                        if (window.supabaseClient) {
+                            try {
+                                let { data, error } = await window.supabaseClient
+                                    .from('riwayat_presensi')
+                                    .select(REKAP_PRESENSI_COLS)
+                                    .eq('tanggal_siklus', tgl)
+                                    .limit(200);
+
+                                if (error) {
+                                    const fallback = await window.supabaseClient
+                                        .from('riwayat_presensi')
+                                        .select(REKAP_PRESENSI_BASE_COLS)
+                                        .eq('tanggal_siklus', tgl)
+                                        .limit(200);
+                                    data = fallback.data;
+                                    error = fallback.error;
+                                }
+
+                                if (!error && Array.isArray(data) && data.length > 0) {
+                                    collected.push(...window.konversiBarisRiwayatPresensiKeAbsensi(data));
+                                }
+                            } catch (e) {}
+
+                            // B. Lengkapi dari baris atomik absitem_<tgl>_% (.limit(200)) agar siswa yang baru presensi tetap masuk lengkap
+                            try {
+                                const { data: atomRows, error: atomErr } = await window.supabaseClient
+                                    .from('app_cloud_db')
+                                    .select('id, payload')
+                                    .like('id', `absitem_${tgl}_%`)
+                                    .limit(200);
+
+                                if (!atomErr && Array.isArray(atomRows)) {
+                                    atomRows.forEach(r => {
+                                        if (r && r.payload && r.payload.nama) {
+                                            // Buang foto Base64 dari cache memori daftar rekap agar ringan
+                                            const itemRingkas = Object.assign({}, r.payload);
+                                            if (itemRingkas.foto_selfie && String(itemRingkas.foto_selfie).startsWith('data:')) itemRingkas.foto_selfie = "";
+                                            if (itemRingkas.foto_url && String(itemRingkas.foto_url).startsWith('data:')) itemRingkas.foto_url = "";
+                                            collected.push(itemRingkas);
+                                        }
+                                    });
+                                }
+                            } catch (e) {}
+                        }
+
+                        // C. Selaraskan nama/NIS terhadap seluruh daftar Master Siswa (121 siswa) di sisi frontend
+                        const aligned = (collected.length > 0 && typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function')
+                            ? window.selaraskanNamaRecordPresensiDenganMaster(collected)
+                            : collected;
+
+                        aligned.forEach(item => {
+                            if (!item) return;
+                            item.tipe_absen = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(item.tipe_absen) : (item.tipe_absen || 'Masuk');
+                            item.tanggal = window.normalizeTanggalStr(item.tanggal, item.id) || tgl;
+                        });
+
+                        return aligned;
+                    },
+                    { ttlMs: CACHE_TTL_5M_MS, force: forceFetch }
+                );
+
+                if (Array.isArray(result) && result.length > 0) {
+                    window.cloudState.absensi = window.mergeUniqueArrayById(
+                        result,
+                        window.cloudState.absensi || [],
+                        (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                    );
+                    if (typeof window.terapkanRegistryPenghapusanGlobal === 'function') {
+                        window.terapkanRegistryPenghapusanGlobal();
+                    }
+                }
+
+                // Tahan auto-pull di dalam renderRekapPresensiMasukPulang selama cache 5 menit masih berlaku
+                window.lastAutoPullRekapPresensiAt = Date.now();
+
+                return Math.max(0, (window.cloudState.absensi || []).length - prevLen);
+            };
+
+            // 4. Query Rekap Jurnal Khusus 1 Tanggal Aktif (.limit(200), Kolom Ringkas, Cache 5 Menit + Guard isFetching)
+            window.tarikLengkapJurnalUntukTanggal = async function(targetDateStr, forceFetch = false) {
+                const tgl = window.normalizeTanggalStr(targetDateStr) || window.getTodayLocalWitaStr();
+                if (!tgl) return 0;
+
+                const cacheKey = `rekap_jurnal_${tgl}`;
+                const prevLen = (window.cloudState.jurnal || []).length;
+
+                const result = await window.sipFetchWithCacheAndGuard(
+                    cacheKey,
+                    async () => {
+                        if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                            window.inisialisasiSupabaseClient();
+                        }
+
+                        const collected = [];
+                        if (window.supabaseClient) {
+                            try {
+                                let { data, error } = await window.supabaseClient
+                                    .from('jurnal_harian')
+                                    .select(REKAP_JURNAL_COLS)
+                                    .eq('tanggal_kegiatan', tgl)
+                                    .limit(200);
+
+                                if (error) {
+                                    const fallback = await window.supabaseClient
+                                        .from('jurnal_harian')
+                                        .select(REKAP_JURNAL_BASE_COLS)
+                                        .eq('tanggal_kegiatan', tgl)
+                                        .limit(200);
+                                    data = fallback.data;
+                                    error = fallback.error;
+                                }
+
+                                if (!error && Array.isArray(data) && data.length > 0) {
+                                    collected.push(...window.konversiBarisJurnalHarianKeJurnal(data));
+                                }
+                            } catch (e) {}
+
+                            try {
+                                const { data: atomJur, error: atomErr } = await window.supabaseClient
+                                    .from('app_cloud_db')
+                                    .select('id, payload')
+                                    .like('id', `juritem_${tgl}_%`)
+                                    .limit(200);
+
+                                if (!atomErr && Array.isArray(atomJur)) {
+                                    atomJur.forEach(r => {
+                                        if (r && r.payload && (r.payload.siswa || r.payload.kegiatan)) {
+                                            collected.push(r.payload);
+                                        }
+                                    });
+                                }
+                            } catch (e) {}
+                        }
+                        return collected;
+                    },
+                    { ttlMs: CACHE_TTL_5M_MS, force: forceFetch }
+                );
+
+                if (Array.isArray(result) && result.length > 0) {
+                    window.cloudState.jurnal = window.mergeUniqueArrayById(
+                        result,
+                        window.cloudState.jurnal || [],
+                        (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                    );
+                    if (typeof window.terapkanRegistryPenghapusanGlobal === 'function') {
+                        window.terapkanRegistryPenghapusanGlobal();
+                    }
+                }
+
+                window.lastAutoPullRekapJurnalAt = Date.now();
+                return Math.max(0, (window.cloudState.jurnal || []).length - prevLen);
+            };
+
+            // 5. Bungkus tarikDataDariCloud dengan Cache 5 Menit & Guard isFetching (Cegah Call Berulang saat Pindah Tab)
+            const prevTarikDataCloudOrig = window.tarikDataDariCloud;
+            if (typeof prevTarikDataCloudOrig === 'function') {
+                window.tarikDataDariCloud = async function(silent = true, forceApply = false) {
+                    const todayStr = window.getTodayLocalWitaStr();
+                    const cacheKey = `cloud_snapshot_${todayStr}`;
+
+                    // Jika tidak dipaksa refresh dan cache 5 menit masih aktif, gunakan data di memori/cache tanpa call Supabase
+                    if (!forceApply && silent) {
+                        const cached = window.sipSessionCacheGet(cacheKey, CACHE_TTL_5M_MS);
+                        if (cached.hit) return true;
+                    }
+
+                    return window.sipFetchWithCacheAndGuard(
+                        cacheKey,
+                        async () => {
+                            const prevBypass = window._egressBypassCache;
+                            if (forceApply) window._egressBypassCache = true;
+                            try {
+                                return await prevTarikDataCloudOrig.call(window, silent, forceApply);
+                            } finally {
+                                window._egressBypassCache = prevBypass;
+                            }
+                        },
+                        { ttlMs: CACHE_TTL_5M_MS, force: !!forceApply }
+                    );
+                };
+            }
+
+            // 6. Cegah pemanggilan ulang di dalam renderRekapPresensiMasukPulang & renderRekapJurnalAdmin saat cache 5 menit masih aktif
+            const prevRenderPresensiNoLoop = window.renderRekapPresensiMasukPulang;
+            if (typeof prevRenderPresensiNoLoop === 'function') {
+                window.renderRekapPresensiMasukPulang = function() {
+                    const activeDate = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                    const cached = window.sipSessionCacheGet(`rekap_presensi_${activeDate}`, CACHE_TTL_5M_MS);
+                    // Jika cache 5 menit masih valid atau sedang fetching, tahan auto-pull di dalam fungsi render
+                    if (cached.hit || window._sipIsFetchingMap[`rekap_presensi_${activeDate}`]) {
+                        window.lastAutoPullRekapPresensiAt = Date.now();
+                    }
+                    return prevRenderPresensiNoLoop.apply(this, arguments);
+                };
+            }
+
+            const prevRenderJurnalNoLoop = window.renderRekapJurnalAdmin;
+            if (typeof prevRenderJurnalNoLoop === 'function') {
+                window.renderRekapJurnalAdmin = function() {
+                    const activeDate = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                    const cached = window.sipSessionCacheGet(`rekap_jurnal_${activeDate}`, CACHE_TTL_5M_MS);
+                    if (cached.hit || window._sipIsFetchingMap[`rekap_jurnal_${activeDate}`]) {
+                        window.lastAutoPullRekapJurnalAt = Date.now();
+                    }
+                    return prevRenderJurnalNoLoop.apply(this, arguments);
+                };
+            }
+
+            // 7. Hubungkan Tombol Refresh Manual (Hapus Cache 5 Menit & Tarik Data Terbaru dengan Guard isFetching)
+            window.segarkanDataPresensiDariCloud = async function() {
+                const tgl = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                window.sipSessionCacheClear("rekap_presensi_");
+                window.sipSessionCacheClear("rest_get_riwayat_presensi");
+                window.sipSessionCacheClear("rest_row_app_cloud_db_id_absensi_day_");
+                window._endpointErrorCooldownMap = {};
+
+                await window.tarikLengkapPresensiUntukTanggal(tgl, true);
+                window.openFeature(window.cloudState.currentFeature || "rekap-masuk-pulang", "Rekap Presensi", true);
+            };
+
+            window.segarkanDataJurnalDariCloud = async function() {
+                const tgl = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                window.sipSessionCacheClear("rekap_jurnal_");
+                window.sipSessionCacheClear("rest_get_jurnal_harian");
+                window.sipSessionCacheClear("rest_row_app_cloud_db_id_jurnal_day_");
+                window._endpointErrorCooldownMap = {};
+
+                await window.tarikLengkapJurnalUntukTanggal(tgl, true);
+                window.openFeature("rekap-jurnal", "Rekap Jurnal Siswa", true);
+            };
+
+            const prevManualDownloadCloud = window.handleManualDownloadCloud;
+            if (typeof prevManualDownloadCloud === 'function') {
+                window.handleManualDownloadCloud = async function() {
+                    window.sipSessionCacheClear("");
+                    return prevManualDownloadCloud.apply(this, arguments);
+                };
+            }
+
+            // 8. Guard pada openFeature: Pindah tab dalam < 5 menit langsung pakai cache tanpa call Supabase
+            const prevOpenFeatureGuarded = window.openFeature;
+            if (typeof prevOpenFeatureGuarded === 'function') {
+                window.openFeature = function(featureId, title, isBackgroundSync = false) {
+                    const res = prevOpenFeatureGuarded.apply(this, arguments);
+                    if (!isBackgroundSync) {
+                        if (featureId === 'rekap-masuk-pulang' || featureId === 'rekap-absensi') {
+                            const tgl = window.selectedRekapPresensiDate || window.getTodayLocalWitaStr();
+                            const cached = window.sipSessionCacheGet(`rekap_presensi_${tgl}`, CACHE_TTL_5M_MS);
+                            if (!cached.hit && !window._sipIsFetchingMap[`rekap_presensi_${tgl}`]) {
+                                window.tarikLengkapPresensiUntukTanggal(tgl, false).then(added => {
+                                    if (added > 0 && window.cloudState.currentFeature === featureId) {
+                                        prevOpenFeatureGuarded.call(window, featureId, title, true);
+                                    }
+                                }).catch(() => {});
+                            }
+                        } else if (featureId === 'rekap-jurnal') {
+                            const tgl = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                            const cached = window.sipSessionCacheGet(`rekap_jurnal_${tgl}`, CACHE_TTL_5M_MS);
+                            if (!cached.hit && !window._sipIsFetchingMap[`rekap_jurnal_${tgl}`]) {
+                                window.tarikLengkapJurnalUntukTanggal(tgl, false).then(added => {
+                                    if (added > 0 && window.cloudState.currentFeature === featureId) {
+                                        prevOpenFeatureGuarded.call(window, featureId, title, true);
+                                    }
+                                }).catch(() => {});
+                            }
+                        }
+                    }
+                    return res;
+                };
+            }
+        })();
+
+        // =========================================================================
+        // MODUL TERARAH: LAZY-LOAD 1 FOTO ON-DEMAND & KOMPRESI SELFIE TARGET 30-50 KB
+        // - Tidak ada unduh/render <img> otomatis di daftar/tabel semua dashboard
+        // - Klik ikon foto hanya mengambil 1 kolom foto sesi terkait (foto_masuk ATAU foto_pulang)
+        // - Kompresi <canvas> maks 560px->480px, kualitas JPEG bertahap mulai 0.55 hingga <= 50 KB
+        // - Upload ke Supabase Storage menyertakan cacheControl: '31536000'
+        // =========================================================================
+        (function() {
+            const MAX_SELFIE_BYTES = 50 * 1024; // Batas maksimal ketat 50 KB (51.200 byte)
+
+            // Hitung ukuran byte aktual dari Data URL Base64 secara akurat
+            const getDataUrlByteSize = function(dataUrl) {
+                if (!dataUrl || typeof dataUrl !== 'string') return 0;
+                const commaIdx = dataUrl.indexOf(',');
+                if (commaIdx === -1) return dataUrl.length;
+                const b64 = dataUrl.slice(commaIdx + 1);
+                const padding = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+                return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+            };
+
+            // 1. Kompresi foto selfie sisi klien ke target 30–50 KB (maksimal 50 KB) menggunakan <canvas>
+            window.kompresFotoSelfieTargetHemat = async function(dataUrl) {
+                if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image')) {
+                    return dataUrl || "";
+                }
+                try {
+                    // Mulai dari dimensi maksimal 560px dan kualitas JPEG 0.55
+                    let out = await window.compressImageDataUrl(dataUrl, 560, 560, 0.55);
+                    if (getDataUrlByteSize(out) <= MAX_SELFIE_BYTES) return out;
+
+                    // Turunkan kualitas JPEG & dimensi secara bertahap hingga ukuran file <= 50 KB
+                    const steps = [
+                        { dim: 540, q: 0.48 },
+                        { dim: 500, q: 0.42 },
+                        { dim: 480, q: 0.36 },
+                        { dim: 440, q: 0.32 },
+                        { dim: 400, q: 0.28 },
+                        { dim: 360, q: 0.24 }
+                    ];
+                    for (let i = 0; i < steps.length && getDataUrlByteSize(out) > MAX_SELFIE_BYTES; i++) {
+                        out = await window.compressImageDataUrl(dataUrl, steps[i].dim, steps[i].dim, steps[i].q);
+                    }
+                    return out;
+                } catch (e) {
+                    return dataUrl;
+                }
+            };
+
+            // 2. Perbarui jepretFotoSelfie agar memakai dimensi maksimal 560px & kualitas awal 0.55 -> target 30-50 KB
+            window.jepretFotoSelfie = async function() {
+                const video = document.getElementById("selfieVideoElement");
+                const preview = document.getElementById("selfieCapturedPreview");
+                if (!video || !video.videoWidth) {
+                    return window.showModalInfo("Kamera Belum Siap", "Silakan tunggu gambar kamera muncul atau unggah foto.");
+                }
+
+                const srcW = video.videoWidth || 560;
+                const srcH = video.videoHeight || 420;
+                const scale = srcW > 560 ? (560 / srcW) : 1;
+                const dstW = Math.round(srcW * scale);
+                const dstH = Math.round(srcH * scale);
+
+                const canvas = document.createElement("canvas");
+                canvas.width = dstW;
+                canvas.height = dstH;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(video, 0, 0, dstW, dstH);
+
+                ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+                ctx.fillRect(0, dstH - 28, dstW, 28);
+                ctx.fillStyle = "#fde047";
+                ctx.font = "bold 10.5px sans-serif";
+                const now = new Date();
+                ctx.fillText("SMKN 1 MARISA PKL | " + now.toLocaleDateString('id-ID') + " " + now.toLocaleTimeString('it-IT') + " WITA", 8, dstH - 10);
+
+                const rawDataUrl = canvas.toDataURL("image/jpeg", 0.55);
+                const compressedBase64 = await window.kompresFotoSelfieTargetHemat(rawDataUrl);
+                window.tempSelfieBase64 = compressedBase64;
+
+                if (preview) {
+                    preview.src = compressedBase64;
+                    preview.style.display = "block";
+                    video.style.display = "none";
+                }
+            };
+
+            // 3. Pastikan uploadFotoKeSupabaseStorage & uploadFotoSelfieSuperCepat selalu memakai kompresi 30-50 KB + cacheControl: '31536000'
+            const prevUploadStorage = window.uploadFotoKeSupabaseStorage;
+            if (typeof prevUploadStorage === 'function') {
+                window.uploadFotoKeSupabaseStorage = async function(base64DataUrl, prefix = 'selfie') {
+                    if (base64DataUrl && typeof base64DataUrl === 'string' && base64DataUrl.startsWith('data:image') && !String(prefix).includes('banner')) {
+                        const readySmall = await window.kompresFotoSelfieTargetHemat(base64DataUrl);
+                        return prevUploadStorage.call(this, readySmall, prefix);
+                    }
+                    return prevUploadStorage.apply(this, arguments);
+                };
+            }
+
+            // 4. Pencarian foto ON-DEMAND ketat untuk 1 FOTO SAJA sesuai sesi yang diklik (foto_masuk ATAU foto_pulang)
+            window.cariFotoPresensiSecaraMendalam = async function(namaSiswa, tipeAbsen, tanggal) {
+                const tglNorm = window.normalizeTanggalStr(tanggal);
+                const sKey = window.normalizeTextCompact(namaSiswa);
+                const tipe = (tipeAbsen && String(tipeAbsen).toLowerCase().includes('pulang')) ? 'Pulang' : 'Masuk';
+                const singleCol = (tipe === 'Pulang') ? 'foto_pulang' : 'foto_masuk';
+
+                // A. Cek memori lokal khusus 1 sesi yang diklik (Masuk saja atau Pulang saja)
+                const localMatch = (window.cloudState.absensi || []).find(a =>
+                    a && window.isNameMatch(a.nama, namaSiswa) &&
+                    window.normalizeTanggalStr(a.tanggal, a.id) === tglNorm &&
+                    (window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')) === tipe &&
+                    (a.foto_url || a.foto_selfie)
+                );
+                if (localMatch) {
+                    const resolved = await window.resolveCloudImageUrl(localMatch.foto_url || localMatch.foto_selfie);
+                    if (resolved) return resolved;
+                }
+
+                // B. Tarik ON-DEMAND HANYA 1 kolom foto yang diklik (select=foto_masuk ATAU select=foto_pulang)
+                try {
+                    const rpId = `rp_${tglNorm}_${sKey}`;
+                    const rows = await window.directRestGetQuery(`riwayat_presensi?id=eq.${encodeURIComponent(rpId)}&select=${singleCol}&limit=1`);
+                    if (Array.isArray(rows) && rows.length > 0 && rows[0] && rows[0][singleCol]) {
+                        const resolved = await window.resolveCloudImageUrl(rows[0][singleCol]);
+                        if (resolved) return resolved;
+                    }
+                } catch (e) {}
+
+                // C. Fallback baris atomik khusus 1 sesi yang diklik saja (absitem_<tgl>_<siswa>_<Masuk|Pulang>)
+                try {
+                    const atomRow = await window.directRestFetchRow('app_cloud_db', 'id', `absitem_${tglNorm}_${sKey}_${tipe}`);
+                    if (atomRow && atomRow.payload && (atomRow.payload.foto_url || atomRow.payload.foto_selfie)) {
+                        const resolved = await window.resolveCloudImageUrl(atomRow.payload.foto_url || atomRow.payload.foto_selfie);
+                        if (resolved) return resolved;
+                    }
+                } catch (e) {}
+
+                return "";
+            };
         })();
         
     </script>
