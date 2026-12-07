@@ -24752,6 +24752,197 @@
                 return "";
             };
         })();
+
+        // =========================================================================
+        // MODUL TERARAH: REKAP ADMIN/PANITIA TANPA IKON FOTO (TEPAT 6 KOLOM) &
+        // ANTI AUTO-FETCH SAAT REFRESH HALAMAN TANPA UPDATE VERSI/REVISI FITUR
+        // =========================================================================
+        (function() {
+            // 1. Penanda Versi Aplikasi & Revisi Fitur Eksplisit
+            // Ubah nilai APP_BUILD_VERSION atau FEATURE_REVISION_HASH setiap kali deploy update fitur
+            const APP_BUILD_VERSION = "2026-12-07-v1";
+            const FEATURE_REVISION_HASH = "sip-pkl-egress-rev-20261207-01";
+            const LS_BUILD_KEY = "SIP_PKL_LOADED_BUILD_VERSION";
+            const LS_REV_KEY = "SIP_PKL_LOADED_REV_HASH";
+
+            window.APP_BUILD_VERSION = APP_BUILD_VERSION;
+            window.FEATURE_REVISION_HASH = FEATURE_REVISION_HASH;
+            window._sipExplicitCloudSyncDepth = 0;
+
+            const cekAdaDataLokalTersimpan = function() {
+                try {
+                    const raw = localStorage.getItem(STORAGE_KEY_DB);
+                    if (!raw) return false;
+                    const parsed = JSON.parse(raw);
+                    return !!(parsed && (
+                        (Array.isArray(parsed.siswa) && parsed.siswa.length > 0) ||
+                        (Array.isArray(parsed.registeredUsers) && parsed.registeredUsers.length > 5) ||
+                        (Array.isArray(parsed.absensi) && parsed.absensi.length > 0)
+                    ));
+                } catch (e) {
+                    return false;
+                }
+            };
+
+            let prevBuild = "";
+            let prevRev = "";
+            try {
+                prevBuild = localStorage.getItem(LS_BUILD_KEY) || sessionStorage.getItem(LS_BUILD_KEY) || "";
+                prevRev = localStorage.getItem(LS_REV_KEY) || sessionStorage.getItem(LS_REV_KEY) || "";
+            } catch (e) {}
+
+            const hasLocalDb = cekAdaDataLokalTersimpan();
+            const isVersionOrFeatureUpdated = (prevBuild !== APP_BUILD_VERSION) || (prevRev !== FEATURE_REVISION_HASH);
+
+            // Jika tidak ada update versi/revisi dan data lokal sudah ada -> hentikan auto-fetch saat refresh
+            window.SIP_AUTO_SYNC_BLOCKED_NO_UPDATE = (!isVersionOrFeatureUpdated && hasLocalDb);
+
+            // Jika ada update versi/revisi baru atau perangkat baru pertama kali muat -> izinkan 1x sinkronisasi awal,
+            // lalu simpan penanda versi terbaru agar refresh berikutnya menggunakan cache lokal tanpa call Supabase
+            if (!window.SIP_AUTO_SYNC_BLOCKED_NO_UPDATE) {
+                const tandaiVersiSudahDimuat = () => {
+                    try {
+                        localStorage.setItem(LS_BUILD_KEY, APP_BUILD_VERSION);
+                        localStorage.setItem(LS_REV_KEY, FEATURE_REVISION_HASH);
+                        sessionStorage.setItem(LS_BUILD_KEY, APP_BUILD_VERSION);
+                        sessionStorage.setItem(LS_REV_KEY, FEATURE_REVISION_HASH);
+                    } catch (e) {}
+                    window.SIP_AUTO_SYNC_BLOCKED_NO_UPDATE = true;
+                };
+                setTimeout(tandaiVersiSudahDimuat, 7000);
+            }
+
+            // Helper untuk menandai aksi sadar pengguna (Refresh manual, klik 1 foto on-demand, atau mutasi data)
+            window.runWithExplicitCloudSync = async function(asyncFn) {
+                window._sipExplicitCloudSyncDepth = (window._sipExplicitCloudSyncDepth || 0) + 1;
+                try {
+                    return await asyncFn();
+                } finally {
+                    window._sipExplicitCloudSyncDepth = Math.max(0, (window._sipExplicitCloudSyncDepth || 1) - 1);
+                }
+            };
+
+            const isAutoSyncBlockedNow = function() {
+                return !!(window.SIP_AUTO_SYNC_BLOCKED_NO_UPDATE && (window._sipExplicitCloudSyncDepth || 0) <= 0);
+            };
+
+            // 2. Cegah penarikan otomatis saat refresh/polling pada seluruh fungsi pembacaan Supabase
+            //    (Tetap berjalan normal jika: update versi, klik Refresh manual, atau mutasi data)
+            const guardAutoReadFn = function(fnName, blockedReturnValue) {
+                const orig = window[fnName];
+                if (typeof orig !== 'function') return;
+                window[fnName] = async function() {
+                    if (isAutoSyncBlockedNow()) {
+                        return blockedReturnValue;
+                    }
+                    try {
+                        return await orig.apply(this, arguments);
+                    } catch (e) {
+                        return blockedReturnValue;
+                    }
+                };
+            };
+
+            guardAutoReadFn("tarikDataDariCloud", false);
+            guardAutoReadFn("tarikBannerMasterDariSupabase", false);
+            guardAutoReadFn("tarikIzinPulangAwalDariCloud", false);
+            guardAutoReadFn("tarikJamGeofenceConfigDariCloud", false);
+            guardAutoReadFn("tarikKunciGpsAtomikSiswaLogin", false);
+            guardAutoReadFn("tarikPetaStempelJurnalDariCloud", false);
+            guardAutoReadFn("tarikLengkapPresensiUntukTanggal", 0);
+            guardAutoReadFn("tarikLengkapJurnalUntukTanggal", 0);
+            guardAutoReadFn("pulihkanKunciGpsDariRiwayatPresensiSiswa", false);
+            guardAutoReadFn("sinkronkanStatusHariIniSiswaAktif", false);
+            guardAutoReadFn("tarikRegistryPenghapusanDariCloud", false);
+            guardAutoReadFn("fetchPaginatedSupabaseRange", { rows: [], totalCount: 0, from: 0, to: 0 });
+
+            // 3. Buka izin sinkronisasi HANYA untuk tombol Refresh manual, klik 1 foto on-demand, & aksi mutasi/submit
+            const wrapExplicitAction = function(fnName) {
+                const orig = window[fnName];
+                if (typeof orig !== 'function') return;
+                window[fnName] = async function() {
+                    return window.runWithExplicitCloudSync(() => orig.apply(this, arguments));
+                };
+            };
+
+            [
+                "segarkanDataPresensiDariCloud",
+                "segarkanDataJurnalDariCloud",
+                "handleManualDownloadCloud",
+                "handleManualUploadCloud",
+                "muatLebihBanyakPresensi",
+                "muatLebihBanyakJurnal",
+                "pilihPresetServerSupabase",
+                "bukaFotoBuktiPresensi",
+                "cariFotoPresensiSecaraMendalam",
+                "simpanPresensiSelfieFinal",
+                "simpanJurnalBaru",
+                "simpanEditJurnalSiswa",
+                "sahkanJurnalSiswa",
+                "kirimSnapshotKeSupabase",
+                "hapusDaftarJurnalPermanenLintasEkosistem",
+                "hapusTerpilihRekapPresensiAdmin",
+                "konfirmasiEksekusiHapusMasalPresensi",
+                "konfirmasiEksekusiHapusMasalJurnal",
+                "submitOnlineAuth",
+                "verifikasiKodeResetGpsSiswa",
+                "bukaModalAmbilPresensiSelfieGPS",
+                "bukaLayarPetaPresensiReguler",
+                "toggleIzinPulangAwalSiswa",
+                "aktifkanSemuaSiswaBimbinganPulangAwal"
+            ].forEach(wrapExplicitAction);
+
+            // Saat ganti tanggal filter manual oleh Admin/Panitia/Guru, izinkan fetch untuk tanggal baru (limit 200, tanpa select('*'))
+            const prevUbahTglPres = window.ubahTanggalFilterRekapPresensi;
+            if (typeof prevUbahTglPres === 'function') {
+                window.ubahTanggalFilterRekapPresensi = function(tglBaru) {
+                    const tglNorm = window.normalizeTanggalStr(tglBaru) || window.getTodayLocalWitaStr();
+                    prevUbahTglPres.apply(this, arguments);
+                    const cached = typeof window.sipSessionCacheGet === 'function'
+                        ? window.sipSessionCacheGet(`rekap_presensi_${tglNorm}`)
+                        : { hit: false };
+                    if (!cached.hit) {
+                        window.runWithExplicitCloudSync(() => window.tarikLengkapPresensiUntukTanggal(tglNorm, false)).then(added => {
+                            if (added > 0 && (window.cloudState.currentFeature === 'rekap-masuk-pulang' || window.cloudState.currentFeature === 'rekap-absensi')) {
+                                window.openFeature(window.cloudState.currentFeature, 'Rekap Presensi', true);
+                            }
+                        }).catch(() => {});
+                    }
+                };
+            }
+
+            // 4. Hilangkan sepenuhnya ikon foto/kamera pada Rekap Riwayat Presensi Admin & Panitia PKL
+            //    dan pastikan kolom tabel tepat 6 kolom:
+            //    1. No | 2. Nama Siswa & Kelas | 3. Tempat PKL | 4. Hari / Tanggal | 5. Jam Masuk | 6. Jam Pulang
+            const prevRenderRekapAdminClean = window.renderRekapPresensiMasukPulang;
+            if (typeof prevRenderRekapAdminClean === 'function') {
+                window.renderRekapPresensiMasukPulang = function() {
+                    let html = prevRenderRekapAdminClean.apply(this, arguments);
+                    const role = window.cloudState.activeRole || "";
+                    const isAdminOrPanitia = (role === 'admin' || role === 'panitia');
+
+                    if (!isAdminOrPanitia || typeof html !== 'string') {
+                        return html;
+                    }
+
+                    // A. Hapus seluruh tombol ikon foto/kamera (📷) untuk Jam Masuk maupun Jam Pulang
+                    html = html.replace(/<button[^>]*onclick="window\.bukaFotoBuktiPresensi\([^"]*\)"[^>]*>[\s\S]*?<\/button>/g, '');
+
+                    // B. Gabungkan checkbox "Pilih Semua" & checkbox per baris ke dalam kolom "No"
+                    //    agar tabel Rekap Riwayat Presensi Admin / Panitia PKL tepat 6 kolom saja
+                    html = html.replace(
+                        /<th[^>]*><input type="checkbox" onchange="window\.toggleAllCheckboxes\('rekap-presensi-admin', this\.checked\)"[^>]*><\/th>\s*<th>No<\/th>/,
+                        `<th style="width:54px; white-space:nowrap;"><input type="checkbox" onchange="window.toggleAllCheckboxes('rekap-presensi-admin', this.checked)" title="Pilih Semua di Halaman Ini" style="margin-right:5px; vertical-align:middle;">No</th>`
+                    );
+                    html = html.replace(
+                        /<tr>\s*<td style="text-align:center;"><input type="checkbox" class="cb-rekap-presensi-admin" value="([^"]*)"><\/td>\s*<td>(\d+)<\/td>/g,
+                        `<tr><td style="white-space:nowrap;"><input type="checkbox" class="cb-rekap-presensi-admin" value="$1" style="margin-right:5px; vertical-align:middle;">$2</td>`
+                    );
+
+                    return html;
+                };
+            }
+        })();
         
     </script>
 </body>
