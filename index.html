@@ -24748,8 +24748,8 @@
         (function() {
             // 1. Penanda Versi Aplikasi & Revisi Fitur Eksplisit
             // Ubah nilai APP_BUILD_VERSION atau FEATURE_REVISION_HASH setiap kali deploy update fitur
-            const APP_BUILD_VERSION = "2026-12-07-v1";
-            const FEATURE_REVISION_HASH = "sip-pkl-egress-rev-20261207-01";
+            const APP_BUILD_VERSION = "2026-12-08-v3";
+            const FEATURE_REVISION_HASH = "sip-pkl-grouping-jurusan-20261208-03";
             const LS_BUILD_KEY = "SIP_PKL_LOADED_BUILD_VERSION";
             const LS_REV_KEY = "SIP_PKL_LOADED_REV_HASH";
 
@@ -24928,6 +24928,1174 @@
                     );
 
                     return html;
+                };
+            }
+        })();
+
+        // =========================================================================
+        // MODUL TERARAH: DELTA SYNC OTOMATIS BERBASIS WATERMARK MIKRO (~120 BYTE)
+        // - Refresh browser/aplikasi TANPA aktivitas baru -> 0 query data (pakai cache lokal)
+        // - Ada siswa presensi datang/pulang atau kirim jurnal -> HANYA tarik data baru (delta)
+        //   dan langsung tampil otomatis di Panitia, Guru, Industri, Orang Tua, & Kepsek
+        //   tanpa perlu mengklik tombol Refresh Data
+        // =========================================================================
+        (function() {
+            const LS_DELTA_META_KEY = "SIP_PKL_DELTA_SYNC_META_V1";
+            const DELTA_PRESENSI_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang,nama_lokasi_absen,status_validasi_lokasi,alasan_presensi,updated_at";
+            const DELTA_PRESENSI_BASE_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang,updated_at";
+            const DELTA_JURNAL_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_kegiatan,uraian_kegiatan,kendala,status_validasi,updated_at";
+            const DELTA_JURNAL_BASE_COLS = "id,siswa_id,nama_siswa,kelas,industri_id,tanggal_kegiatan,uraian_kegiatan,kendala,status_validasi,updated_at";
+
+            window._deltaSyncInFlight = false;
+            window._deltaSyncLastCheckAt = 0;
+
+            const readLocalDeltaMeta = function() {
+                try {
+                    const raw = localStorage.getItem(LS_DELTA_META_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && typeof parsed === 'object') {
+                            return {
+                                absensiTs: Number(parsed.absensiTs || 0),
+                                jurnalTs: Number(parsed.jurnalTs || 0),
+                                absensiIso: String(parsed.absensiIso || ""),
+                                jurnalIso: String(parsed.jurnalIso || "")
+                            };
+                        }
+                    }
+                } catch (e) {}
+                return { absensiTs: 0, jurnalTs: 0, absensiIso: "", jurnalIso: "" };
+            };
+
+            const writeLocalDeltaMeta = function(meta) {
+                try {
+                    localStorage.setItem(LS_DELTA_META_KEY, JSON.stringify({
+                        absensiTs: Number(meta.absensiTs || 0),
+                        jurnalTs: Number(meta.jurnalTs || 0),
+                        absensiIso: String(meta.absensiIso || ""),
+                        jurnalIso: String(meta.jurnalIso || "")
+                    }));
+                } catch (e) {}
+            };
+
+            const isSafeToRerenderDeltaUI = function() {
+                const isModalOpen =
+                    (document.getElementById('modalDynamicBackdrop')?.style.display === 'flex') ||
+                    (document.getElementById('modalInfoBackdrop')?.style.display === 'flex') ||
+                    (document.getElementById('modalConfirmBackdrop')?.style.display === 'flex') ||
+                    !!document.getElementById('modalExportHtmlPreviewOverlay') ||
+                    !!document.getElementById('overlayPetaPresensiDigital');
+                const isDrawerOpen = document.getElementById('appSidebar')?.classList.contains('open');
+                const activeEl = document.activeElement;
+                const isTyping = activeEl && (
+                    activeEl.tagName === 'INPUT' ||
+                    activeEl.tagName === 'TEXTAREA' ||
+                    activeEl.tagName === 'SELECT' ||
+                    activeEl.isContentEditable
+                );
+                return !isModalOpen && !isDrawerOpen && !isTyping;
+            };
+
+            // 1. Perbarui penanda mikro (~120 byte) di Cloud setiap kali ada presensi/jurnal baru
+            window.tandaiAktivitasBaruDiWatermark = async function(jenisAktivitas) {
+                try {
+                    if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                        window.inisialisasiSupabaseClient();
+                    }
+                    const nowTs = Date.now();
+                    const nowIso = new Date(nowTs).toISOString();
+                    let currentRemote = { absensiTs: 0, jurnalTs: 0, absensiIso: "", jurnalIso: "" };
+
+                    if (window.supabaseClient) {
+                        const { data } = await window.supabaseClient
+                            .from('app_cloud_db')
+                            .select('payload')
+                            .eq('id', 'sync_delta_watermark')
+                            .maybeSingle();
+                        if (data && data.payload && typeof data.payload === 'object') {
+                            currentRemote = Object.assign(currentRemote, data.payload);
+                        }
+                    }
+
+                    const nextPayload = {
+                        absensiTs: Number(currentRemote.absensiTs || 0),
+                        jurnalTs: Number(currentRemote.jurnalTs || 0),
+                        absensiIso: String(currentRemote.absensiIso || ""),
+                        jurnalIso: String(currentRemote.jurnalIso || ""),
+                        updatedAt: nowTs
+                    };
+
+                    if (jenisAktivitas === 'absensi' || jenisAktivitas === 'both') {
+                        nextPayload.absensiTs = Math.max(nextPayload.absensiTs + 1, nowTs);
+                        nextPayload.absensiIso = nowIso;
+                    }
+                    if (jenisAktivitas === 'jurnal' || jenisAktivitas === 'both') {
+                        nextPayload.jurnalTs = Math.max(nextPayload.jurnalTs + 1, nowTs);
+                        nextPayload.jurnalIso = nowIso;
+                    }
+
+                    if (typeof window.upsertPresensiSuperAndal === 'function') {
+                        await window.upsertPresensiSuperAndal('app_cloud_db', {
+                            id: 'sync_delta_watermark',
+                            payload: nextPayload
+                        }, 'id', 5000);
+                    } else if (window.supabaseClient) {
+                        await window.supabaseClient
+                            .from('app_cloud_db')
+                            .upsert({ id: 'sync_delta_watermark', payload: nextPayload }, { onConflict: 'id' });
+                    }
+
+                    // Perangkat pengirim sendiri sudah punya data barunya -> catat sebagai sudah sinkron
+                    const localMeta = readLocalDeltaMeta();
+                    if (jenisAktivitas === 'absensi' || jenisAktivitas === 'both') {
+                        localMeta.absensiTs = Math.max(localMeta.absensiTs, nextPayload.absensiTs);
+                        localMeta.absensiIso = nextPayload.absensiIso;
+                    }
+                    if (jenisAktivitas === 'jurnal' || jenisAktivitas === 'both') {
+                        localMeta.jurnalTs = Math.max(localMeta.jurnalTs, nextPayload.jurnalTs);
+                        localMeta.jurnalIso = nextPayload.jurnalIso;
+                    }
+                    writeLocalDeltaMeta(localMeta);
+                } catch (e) {}
+            };
+
+            // 2. Cek Watermark Mikro (~120 byte) & Tarik HANYA Data Baru (Delta Sync)
+            //    - Jika tidak ada perubahan pada watermark -> 0 query tabel presensi/jurnal!
+            //    - Jika ada perubahan -> HANYA tarik baris dengan updated_at > lastSyncedIso
+            window.cekDanTarikDeltaDataBaru = async function(reason = "auto") {
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+                if (window.isSavingToCloud || window._deltaSyncInFlight) return false;
+
+                const nowMs = Date.now();
+                const minInterval = (reason === 'page_load' || reason === 'visibility') ? 4000 : 25000;
+                if (nowMs - (window._deltaSyncLastCheckAt || 0) < minInterval) return false;
+
+                window._deltaSyncInFlight = true;
+                window._deltaSyncLastCheckAt = nowMs;
+
+                try {
+                    if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                        window.inisialisasiSupabaseClient();
+                    }
+                    if (!window.supabaseClient) return false;
+
+                    // Langkah A: Baca HANYA 1 baris penanda mikro (~120 byte)
+                    const { data: wmRow, error: wmErr } = await window.supabaseClient
+                        .from('app_cloud_db')
+                        .select('payload')
+                        .eq('id', 'sync_delta_watermark')
+                        .maybeSingle();
+
+                    if (wmErr || !wmRow || !wmRow.payload) {
+                        return false;
+                    }
+
+                    const remote = wmRow.payload;
+                    const remoteAbsTs = Number(remote.absensiTs || 0);
+                    const remoteJurTs = Number(remote.jurnalTs || 0);
+                    const localMeta = readLocalDeltaMeta();
+
+                    // Inisialisasi pertama kali pada perangkat yang sudah punya data lokal:
+                    // Catat baseline watermark saat ini agar refresh tanpa aktivitas baru = 0 penarikan data lama
+                    if (localMeta.absensiTs === 0 && localMeta.jurnalTs === 0) {
+                        const todayIsoStart = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+                        localMeta.absensiTs = remoteAbsTs;
+                        localMeta.jurnalTs = remoteJurTs;
+                        localMeta.absensiIso = remote.absensiIso || todayIsoStart;
+                        localMeta.jurnalIso = remote.jurnalIso || todayIsoStart;
+                        writeLocalDeltaMeta(localMeta);
+                        return false;
+                    }
+
+                    const hasNewAbsensi = remoteAbsTs > localMeta.absensiTs;
+                    const hasNewJurnal = remoteJurTs > localMeta.jurnalTs;
+
+                    // TIDAK ADA AKTIVITAS BARU -> STOP! 0 query ke riwayat_presensi / jurnal_harian / app_state
+                    if (!hasNewAbsensi && !hasNewJurnal) {
+                        return false;
+                    }
+
+                    let dataBerubah = false;
+                    const todayStr = window.getTodayLocalWitaStr();
+
+                    // Langkah B: Jika ada Presensi baru -> HANYA tarik baris baru (updated_at > lastAbsensiIso)
+                    if (hasNewAbsensi) {
+                        const sinceIso = localMeta.absensiIso
+                            ? new Date(Math.max(0, Date.parse(localMeta.absensiIso) - 5000)).toISOString()
+                            : new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+                        const collectedAbs = [];
+                        try {
+                            let { data: deltaSqlAbs, error: errAbs } = await window.supabaseClient
+                                .from('riwayat_presensi')
+                                .select(DELTA_PRESENSI_COLS)
+                                .gt('updated_at', sinceIso)
+                                .order('updated_at', { ascending: false })
+                                .limit(60);
+
+                            if (errAbs) {
+                                const fb = await window.supabaseClient
+                                    .from('riwayat_presensi')
+                                    .select(DELTA_PRESENSI_BASE_COLS)
+                                    .gt('updated_at', sinceIso)
+                                    .order('updated_at', { ascending: false })
+                                    .limit(60);
+                                deltaSqlAbs = fb.data;
+                            }
+                            if (Array.isArray(deltaSqlAbs) && deltaSqlAbs.length > 0) {
+                                collectedAbs.push(...window.konversiBarisRiwayatPresensiKeAbsensi(deltaSqlAbs));
+                            }
+                        } catch (e) {}
+
+                        // Lengkapi juga delta baris atomik absitem_<hari_ini>_% yang baru masuk
+                        try {
+                            const { data: deltaAtomAbs } = await window.supabaseClient
+                                .from('app_cloud_db')
+                                .select('id, payload')
+                                .like('id', `absitem_${todayStr}_%`)
+                                .gt('updated_at', sinceIso)
+                                .limit(60);
+
+                            if (Array.isArray(deltaAtomAbs)) {
+                                deltaAtomAbs.forEach(r => {
+                                    if (r && r.payload && r.payload.nama) {
+                                        const ringkas = Object.assign({}, r.payload);
+                                        if (ringkas.foto_selfie && String(ringkas.foto_selfie).startsWith('data:')) ringkas.foto_selfie = "";
+                                        if (ringkas.foto_url && String(ringkas.foto_url).startsWith('data:')) ringkas.foto_url = "";
+                                        collectedAbs.push(ringkas);
+                                    }
+                                });
+                            }
+                        } catch (e) {}
+
+                        if (collectedAbs.length > 0) {
+                            const aligned = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
+                                ? window.selaraskanNamaRecordPresensiDenganMaster(collectedAbs)
+                                : collectedAbs;
+                            aligned.forEach(item => {
+                                if (!item) return;
+                                item.tipe_absen = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(item.tipe_absen) : (item.tipe_absen || 'Masuk');
+                                item.tanggal = window.normalizeTanggalStr(item.tanggal, item.id) || todayStr;
+                            });
+                            window.cloudState.absensi = window.mergeUniqueArrayById(
+                                aligned,
+                                window.cloudState.absensi || [],
+                                (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                            );
+                            if (typeof window.terapkanRegistryPenghapusanGlobal === 'function') {
+                                window.terapkanRegistryPenghapusanGlobal();
+                            }
+                            dataBerubah = true;
+                        }
+
+                        localMeta.absensiTs = remoteAbsTs;
+                        localMeta.absensiIso = remote.absensiIso || new Date().toISOString();
+                    }
+
+                    // Langkah C: Jika ada Jurnal baru -> HANYA tarik baris baru (updated_at > lastJurnalIso)
+                    if (hasNewJurnal) {
+                        const sinceJurIso = localMeta.jurnalIso
+                            ? new Date(Math.max(0, Date.parse(localMeta.jurnalIso) - 5000)).toISOString()
+                            : new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+                        const collectedJur = [];
+                        try {
+                            let { data: deltaSqlJur, error: errJur } = await window.supabaseClient
+                                .from('jurnal_harian')
+                                .select(DELTA_JURNAL_COLS)
+                                .gt('updated_at', sinceJurIso)
+                                .order('updated_at', { ascending: false })
+                                .limit(60);
+
+                            if (errJur) {
+                                const fb = await window.supabaseClient
+                                    .from('jurnal_harian')
+                                    .select(DELTA_JURNAL_BASE_COLS)
+                                    .gt('updated_at', sinceJurIso)
+                                    .order('updated_at', { ascending: false })
+                                    .limit(60);
+                                deltaSqlJur = fb.data;
+                            }
+                            if (Array.isArray(deltaSqlJur) && deltaSqlJur.length > 0) {
+                                collectedJur.push(...window.konversiBarisJurnalHarianKeJurnal(deltaSqlJur));
+                            }
+                        } catch (e) {}
+
+                        try {
+                            const { data: deltaAtomJur } = await window.supabaseClient
+                                .from('app_cloud_db')
+                                .select('id, payload')
+                                .like('id', `juritem_${todayStr}_%`)
+                                .gt('updated_at', sinceJurIso)
+                                .limit(60);
+
+                            if (Array.isArray(deltaAtomJur)) {
+                                deltaAtomJur.forEach(r => {
+                                    if (r && r.payload && (r.payload.siswa || r.payload.kegiatan)) {
+                                        collectedJur.push(r.payload);
+                                    }
+                                });
+                            }
+                        } catch (e) {}
+
+                        if (collectedJur.length > 0) {
+                            window.cloudState.jurnal = window.mergeUniqueArrayById(
+                                collectedJur,
+                                window.cloudState.jurnal || [],
+                                (j) => `${window.normalizeTextCompact(j.siswa)}_${window.normalizeTanggalStr(j.tanggal, j.id)}_${window.normalizeTextCompact(j.kegiatan)}`
+                            );
+                            if (typeof window.terapkanRegistryPenghapusanGlobal === 'function') {
+                                window.terapkanRegistryPenghapusanGlobal();
+                            }
+                            dataBerubah = true;
+                        }
+
+                        localMeta.jurnalTs = remoteJurTs;
+                        localMeta.jurnalIso = remote.jurnalIso || new Date().toISOString();
+                    }
+
+                    writeLocalDeltaMeta(localMeta);
+
+                    // Langkah D: Simpan hasil gabungan ke localStorage & langsung segarkan layar aktif semua ekosistem
+                    if (dataBerubah) {
+                        if (typeof window.scheduleAsyncLocalSave === 'function') {
+                            window.scheduleAsyncLocalSave();
+                        }
+                        if (window.cloudState.userProfile && window.cloudState.currentFeature && isSafeToRerenderDeltaUI()) {
+                            const cf = window.cloudState.currentFeature;
+                            const autoRefreshFeatures = [
+                                'dashboard',
+                                'rekap-masuk-pulang',
+                                'rekap-absensi',
+                                'rekap-jurnal',
+                                'validasi-jurnal',
+                                'presensi',
+                                'presensi-digital',
+                                'jurnal',
+                                'presensi-ananda',
+                                'jurnal-ananda',
+                                'kepsek-disiplin'
+                            ];
+                            if (autoRefreshFeatures.includes(cf)) {
+                                const scrollY = window.scrollY || window.pageYOffset || 0;
+                                window.openFeature(cf, undefined, true);
+                                window.scrollTo({ top: scrollY, behavior: 'instant' });
+                            }
+                        }
+                    }
+
+                    return dataBerubah;
+                } catch (err) {
+                    return false;
+                } finally {
+                    window._deltaSyncInFlight = false;
+                }
+            };
+
+            // 3. Kaitkan penulisan watermark mikro pada aksi siswa presensi & kirim/edit/sahkan jurnal
+            const prevKirimAtomikWm = window.kirimPresensiAtomikKeCloud;
+            if (typeof prevKirimAtomikWm === 'function') {
+                window.kirimPresensiAtomikKeCloud = async function() {
+                    const ok = await prevKirimAtomikWm.apply(this, arguments);
+                    if (ok) {
+                        window.tandaiAktivitasBaruDiWatermark('absensi').catch(() => {});
+                    }
+                    return ok;
+                };
+            }
+
+            const prevSimpanJurnalWm = window.simpanJurnalBaru;
+            if (typeof prevSimpanJurnalWm === 'function') {
+                window.simpanJurnalBaru = async function() {
+                    const res = await prevSimpanJurnalWm.apply(this, arguments);
+                    window.tandaiAktivitasBaruDiWatermark('jurnal').catch(() => {});
+                    return res;
+                };
+            }
+
+            const prevEditJurnalWm = window.simpanEditJurnalSiswa;
+            if (typeof prevEditJurnalWm === 'function') {
+                window.simpanEditJurnalSiswa = async function() {
+                    const res = await prevEditJurnalWm.apply(this, arguments);
+                    window.tandaiAktivitasBaruDiWatermark('jurnal').catch(() => {});
+                    return res;
+                };
+            }
+
+            const prevSahkanJurnalWm = window.sahkanJurnalSiswa;
+            if (typeof prevSahkanJurnalWm === 'function') {
+                window.sahkanJurnalSiswa = async function() {
+                    const res = await prevSahkanJurnalWm.apply(this, arguments);
+                    window.tandaiAktivitasBaruDiWatermark('jurnal').catch(() => {});
+                    return res;
+                };
+            }
+
+            // Saat tombol Refresh Manual ditekan, selaraskan juga watermark lokal agar tidak menarik ulang data yang sama
+            const syncLocalMetaToRemoteNow = async () => {
+                try {
+                    if (!window.supabaseClient) return;
+                    const { data } = await window.supabaseClient
+                        .from('app_cloud_db')
+                        .select('payload')
+                        .eq('id', 'sync_delta_watermark')
+                        .maybeSingle();
+                    if (data && data.payload) {
+                        writeLocalDeltaMeta({
+                            absensiTs: Number(data.payload.absensiTs || Date.now()),
+                            jurnalTs: Number(data.payload.jurnalTs || Date.now()),
+                            absensiIso: data.payload.absensiIso || new Date().toISOString(),
+                            jurnalIso: data.payload.jurnalIso || new Date().toISOString()
+                        });
+                    }
+                } catch (e) {}
+            };
+
+            const prevRefreshPresWm = window.segarkanDataPresensiDariCloud;
+            if (typeof prevRefreshPresWm === 'function') {
+                window.segarkanDataPresensiDariCloud = async function() {
+                    const r = await prevRefreshPresWm.apply(this, arguments);
+                    syncLocalMetaToRemoteNow();
+                    return r;
+                };
+            }
+
+            const prevRefreshJurWm = window.segarkanDataJurnalDariCloud;
+            if (typeof prevRefreshJurWm === 'function') {
+                window.segarkanDataJurnalDariCloud = async function() {
+                    const r = await prevRefreshJurWm.apply(this, arguments);
+                    syncLocalMetaToRemoteNow();
+                    return r;
+                };
+            }
+
+            // 4. Jalankan pemeriksaan Watermark Mikro otomatis:
+            //    - Saat halaman baru dimuat/di-refresh (hanya 120 byte; jika tak ada data baru -> 0 tarikan data)
+            //    - Setiap 30 detik saat tab aktif (otomatis menampilkan presensi & jurnal baru tanpa klik Refresh)
+            //    - Saat kembali ke tab browser / aplikasi
+            setTimeout(() => {
+                window.cekDanTarikDeltaDataBaru('page_load').catch(() => {});
+            }, 1500);
+
+            setInterval(() => {
+                if (!document.hidden && window.cloudState.userProfile) {
+                    window.cekDanTarikDeltaDataBaru('poll').catch(() => {});
+                }
+            }, 30000);
+
+            window.addEventListener('visibilitychange', () => {
+                if (!document.hidden && window.cloudState.userProfile) {
+                    window.cekDanTarikDeltaDataBaru('visibility').catch(() => {});
+                }
+            });
+        })();
+
+        // =========================================================================
+        // MODUL TERARAH: PENGELOMPOKAN REKAP RIWAYAT PRESENSI & JURNAL LINTAS EKOSISTEM
+        // Urutan Baku: 1. Jurusan -> 2. Hari / Tanggal -> 3. Waktu Terawal (Lebih Dulu)
+        // Berlaku untuk tampilan tabel & hasil Export (Excel / HTML / Print PDF)
+        // pada Panitia PKL, Admin, Kepala Sekolah, Guru Pembimbing, Industri, Siswa & Orang Tua
+        // =========================================================================
+        (function() {
+            const JURUSAN_ORDER_LIST = Array.isArray(DAFTAR_JURUSAN_SMKN1)
+                ? DAFTAR_JURUSAN_SMKN1
+                : ["XII AK", "XII BD", "XII NKPI", "XII DPIB", "XII TSM", "XII TKR", "XII TJKT", "XII TP", "XII TKP"];
+
+            // 1. Helper Normalisasi & Urutan Jurusan
+            window.getJurusanResmiUntukGrouping = function(kelasRaw, namaSiswa = "", userId = "") {
+                let kls = String(kelasRaw || "").trim();
+                if ((!kls || kls === '-') && namaSiswa && typeof window.getStudentPlacementInfo === 'function') {
+                    const info = window.getStudentPlacementInfo(namaSiswa, userId);
+                    if (info && info.kelas && info.kelas !== '-') kls = info.kelas;
+                }
+                if (!kls || kls === '-') return "Lainnya / Belum Ada Jurusan";
+                return typeof window.normalisasiKodeKelas === 'function' ? window.normalisasiKodeKelas(kls) : kls;
+            };
+
+            window.getJurusanOrderRank = function(jurusanNorm) {
+                const idx = JURUSAN_ORDER_LIST.indexOf(jurusanNorm);
+                return idx !== -1 ? idx : 999;
+            };
+
+            // 2. Helper Ekstraksi Waktu Presensi / Pengisian Jurnal (dalam detik sejak 00:00 WITA, lebih awal = angka lebih kecil)
+            window.parseJamStrToSeconds = function(rawJam) {
+                if (!rawJam) return 999999;
+                const m = String(rawJam).match(/(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?/);
+                if (!m) return 999999;
+                const hh = parseInt(m[1], 10);
+                const mm = parseInt(m[2], 10);
+                const ss = m[3] ? parseInt(m[3], 10) : 0;
+                if (isNaN(hh) || isNaN(mm)) return 999999;
+                return (hh * 3600) + (mm * 60) + ss;
+            };
+
+            window.extractJurnalWitaTimeInfo = function(j) {
+                if (!j) return { hm: "", sortSec: 999999 };
+                if (j.jam && /\d{1,2}[:.]\d{2}/.test(String(j.jam))) {
+                    const sec = window.parseJamStrToSeconds(j.jam);
+                    const m = String(j.jam).match(/(\d{1,2})[:.](\d{2})/);
+                    const hm = m ? `${String(m[1]).padStart(2, '0')}:${m[2]}` : String(j.jam);
+                    return { hm, sortSec: sec };
+                }
+                // Coba ambil timestamp dari ID (misal jur_1765170123456_...)
+                const mId = String(j.id || "").match(/(\d{12,14})/);
+                if (mId && mId[1]) {
+                    const ts = parseInt(mId[1], 10);
+                    if (!isNaN(ts) && ts > 1600000000000) {
+                        const wita = new Date(ts + (8 * 3600000));
+                        const hh = wita.getUTCHours();
+                        const mm = wita.getUTCMinutes();
+                        const ss = wita.getUTCSeconds();
+                        return {
+                            hm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+                            sortSec: (hh * 3600) + (mm * 60) + ss
+                        };
+                    }
+                }
+                // Fallback dari updated_at / updatedAt / createdAt
+                const rawTs = j.createdAt || j.updated_at || j.updatedAt;
+                if (rawTs) {
+                    const d = new Date(rawTs);
+                    const ms = d.getTime();
+                    if (!isNaN(ms)) {
+                        const wita = new Date(ms + (8 * 3600000));
+                        const hh = wita.getUTCHours();
+                        const mm = wita.getUTCMinutes();
+                        const ss = wita.getUTCSeconds();
+                        return {
+                            hm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+                            sortSec: (hh * 3600) + (mm * 60) + ss
+                        };
+                    }
+                }
+                return { hm: "", sortSec: 999999 };
+            };
+
+            // Pembanding standar: 1. Jurusan -> 2. Hari/Tanggal (Terbaru di atas) -> 3. Waktu Paling Awal Lebih Dulu -> 4. Nama
+            window.compareRekapByJurusanTanggalWaktu = function(a, b) {
+                const rankA = window.getJurusanOrderRank(a.jurusan);
+                const rankB = window.getJurusanOrderRank(b.jurusan);
+                if (rankA !== rankB) return rankA - rankB;
+                if (a.jurusan !== b.jurusan) return String(a.jurusan || "").localeCompare(String(b.jurusan || ""));
+
+                const tglA = String(a.tanggal || "");
+                const tglB = String(b.tanggal || "");
+                if (tglA !== tglB) return tglB.localeCompare(tglA);
+
+                const secA = typeof a.timeSec === 'number' ? a.timeSec : 999999;
+                const secB = typeof b.timeSec === 'number' ? b.timeSec : 999999;
+                if (secA !== secB) return secA - secB;
+
+                const sec2A = typeof a.timeSec2 === 'number' ? a.timeSec2 : 999999;
+                const sec2B = typeof b.timeSec2 === 'number' ? b.timeSec2 : 999999;
+                if (sec2A !== sec2B) return sec2A - sec2B;
+
+                return String(a.nama || "").localeCompare(String(b.nama || ""));
+            };
+
+            // Helper penyisip baris header kelompok Jurusan & re-numbering nomor urut secara bersih di DOM
+            const groupAndSortRenderedTableHtml = function(html, modeType, filterJurusanVal = "") {
+                if (!html || typeof html !== 'string' || !html.includes('<tbody>')) return html;
+                try {
+                    const container = document.createElement('div');
+                    container.innerHTML = html;
+                    const table = container.querySelector('table');
+                    const tbody = table ? table.querySelector('tbody') : null;
+                    if (!table || !tbody) return html;
+
+                    const rows = Array.from(tbody.querySelectorAll('tr'));
+                    if (rows.length === 0) return html;
+                    if (rows.length === 1 && rows[0].querySelector('.empty-placeholder')) return html;
+
+                    const colCount = table.querySelectorAll('thead th').length || rows[0].children.length || 6;
+
+                    const parsedItems = [];
+                    rows.forEach(tr => {
+                        const cells = Array.from(tr.children);
+                        if (cells.length < 4 || tr.querySelector('.empty-placeholder')) return;
+
+                        // Deteksi apakah kolom 0 adalah kolom checkbox tersendiri (seperti di Rekap Jurnal Admin/Panitia)
+                        const hasStandaloneCbCol = !!(cells[0].querySelector('input[type="checkbox"]') && cells[0].textContent.trim() === '');
+                        const noColIdx = hasStandaloneCbCol ? 1 : 0;
+                        const namaColIdx = noColIdx + 1;
+                        const tglColIdx = (modeType === 'validasi-jurnal') ? (noColIdx + 2) : (noColIdx + 3);
+
+                        const namaCellText = (cells[namaColIdx]?.textContent || "").trim();
+                        const namaBold = (cells[namaColIdx]?.querySelector('b')?.textContent || namaCellText).trim();
+                        const kelasMatch = namaCellText.match(/\(([^)]+)\)/);
+                        const rawKelas = kelasMatch ? kelasMatch[1].trim() : "";
+                        const jurusan = window.getJurusanResmiUntukGrouping(rawKelas, namaBold);
+
+                        // Terapkan filter jurusan jika dipilih oleh Guru / Industri
+                        if (filterJurusanVal && jurusan !== filterJurusanVal) {
+                            return;
+                        }
+
+                        const rawTglText = (cells[tglColIdx]?.textContent || "").trim();
+                        const tglMatch = rawTglText.match(/\d{4}-\d{2}-\d{2}/);
+                        const tanggal = tglMatch ? tglMatch[0] : window.normalizeTanggalStr(rawTglText);
+
+                        let timeSec = 999999;
+                        let timeSec2 = 999999;
+
+                        if (modeType === 'presensi') {
+                            const masukText = (cells[tglColIdx + 1]?.textContent || "").trim();
+                            const pulangText = (cells[tglColIdx + 2]?.textContent || "").trim();
+                            timeSec = window.parseJamStrToSeconds(masukText);
+                            timeSec2 = window.parseJamStrToSeconds(pulangText);
+                        } else if (modeType === 'jurnal' || modeType === 'validasi-jurnal') {
+                            const uraianColIdx = (modeType === 'validasi-jurnal') ? (tglColIdx + 1) : (tglColIdx + 1);
+                            const uraianText = (cells[uraianColIdx]?.textContent || "").trim();
+                            const matchJur = (window.cloudState.jurnal || []).find(j =>
+                                j && window.normalizeTanggalStr(j.tanggal, j.id) === tanggal &&
+                                window.isNameMatch(j.siswa, namaBold) &&
+                                (!uraianText || uraianText.includes('Belum Mengirim') || window.normalizeTextCompact(j.kegiatan).startsWith(window.normalizeTextCompact(uraianText).substring(0, 18)))
+                            );
+                            if (matchJur) {
+                                const tInfo = window.extractJurnalWitaTimeInfo(matchJur);
+                                timeSec = tInfo.sortSec;
+                                // Tampilkan label jam pengisian WITA secara ringkas di bawah tanggal jika belum ada
+                                if (tInfo.hm && cells[tglColIdx] && !cells[tglColIdx].textContent.includes('WITA')) {
+                                    const badgeJam = document.createElement('div');
+                                    badgeJam.style.cssText = 'font-size:9.5px; color:#0284c7; font-weight:800; margin-top:2px;';
+                                    badgeJam.textContent = `⏰ ${tInfo.hm} WITA`;
+                                    cells[tglColIdx].appendChild(badgeJam);
+                                }
+                            }
+                        }
+
+                        parsedItems.push({
+                            tr,
+                            noColIdx,
+                            jurusan,
+                            tanggal,
+                            timeSec,
+                            timeSec2,
+                            nama: namaBold
+                        });
+                    });
+
+                    if (parsedItems.length === 0) {
+                        tbody.innerHTML = `<tr><td colspan="${colCount}" class="empty-placeholder">Tidak ada data untuk jurusan <b>${filterJurusanVal}</b>.</td></tr>`;
+                        return container.innerHTML;
+                    }
+
+                    // Urutkan ketat: Jurusan -> Hari/Tanggal -> Waktu Paling Awal Lebih Dulu -> Nama
+                    parsedItems.sort(window.compareRekapByJurusanTanggalWaktu);
+
+                    // Hitung jumlah baris per Jurusan untuk judul grup
+                    const countByJurusan = {};
+                    parsedItems.forEach(it => {
+                        countByJurusan[it.jurusan] = (countByJurusan[it.jurusan] || 0) + 1;
+                    });
+
+                    tbody.innerHTML = '';
+                    let lastJurusan = null;
+                    let nomorUrut = 1;
+
+                    parsedItems.forEach(it => {
+                        if (it.jurusan !== lastJurusan) {
+                            lastJurusan = it.jurusan;
+                            const headerTr = document.createElement('tr');
+                            headerTr.className = 'rekap-group-jurusan-row';
+                            headerTr.innerHTML = `<td colspan="${colCount}" style="background:linear-gradient(90deg, #dbeafe 0%, #eff6ff 100%); color:#0369a1; font-weight:950; font-size:11.5px; padding:7px 12px; border-top:2px solid #93c5fd; border-bottom:1.5px solid #bfdbfe; letter-spacing:0.3px;">
+                                🎓 JURUSAN: ${it.jurusan} &nbsp;<span style="background:#0284c7; color:#ffffff; padding:1.5px 7px; border-radius:10px; font-size:10px; font-weight:850;">${countByJurusan[it.jurusan]} Data</span>
+                                <span style="float:right; font-size:9.5px; color:#475569; font-weight:750;">Urut: Hari/Tanggal &bull; Waktu Terawal</span>
+                            </td>`;
+                            tbody.appendChild(headerTr);
+                        }
+
+                        // Perbarui nomor urut di kolom No (sambil mempertahankan checkbox bila tergabung di dalam kolom No)
+                        const noCell = it.tr.children[it.noColIdx];
+                        if (noCell) {
+                            const cbInside = noCell.querySelector('input[type="checkbox"]');
+                            if (cbInside) {
+                                noCell.innerHTML = '';
+                                noCell.appendChild(cbInside);
+                                noCell.appendChild(document.createTextNode(String(nomorUrut)));
+                            } else {
+                                noCell.textContent = String(nomorUrut);
+                            }
+                        }
+                        nomorUrut++;
+                        tbody.appendChild(it.tr);
+                    });
+
+                    return container.innerHTML;
+                } catch (e) {
+                    return html;
+                }
+            };
+
+            // Helper menyisipkan bilah cepat Filter Jurusan untuk Guru Pembimbing & Mitra Industri
+            const injectCompactJurusanFilterForNonAdmin = function(html, featureType, currentSelectedJurusan) {
+                const role = window.cloudState.activeRole || "";
+                if (role !== 'guru' && role !== 'industri') return html;
+                if (!html || typeof html !== 'string' || !html.includes('table-wrap')) return html;
+
+                const fnChange = (featureType === 'presensi')
+                    ? `window.ubahFilterTambahanRekapPresensi('kelas', this.value)`
+                    : (featureType === 'validasi-jurnal'
+                        ? `window.selectedValidasiJurnalKelas = this.value; window.openFeature('validasi-jurnal', 'Validasi Jurnal', true);`
+                        : `window.ubahFilterTambahanRekapJurnal('kelas', this.value)`);
+
+                const opts = `<option value="">🎓 Semua Jurusan (Dikelompokkan per Jurusan)</option>` +
+                    JURUSAN_ORDER_LIST.map(k => `<option value="${k}" ${currentSelectedJurusan === k ? 'selected' : ''}>${k}</option>`).join('');
+
+                const barHtml = `
+                <div style="background:#f0f9ff; border:1.5px solid #bae6fd; border-radius:12px; padding:8px 12px; margin-bottom:8px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                    <span style="font-size:11px; font-weight:900; color:#0369a1;">🎓 Pilah &amp; Kelompokkan Jurusan:</span>
+                    <select onchange="${fnChange}" class="form-control" style="width:auto; min-width:210px; padding:5px 10px; font-size:11.5px; font-weight:800; background:#ffffff;">
+                        ${opts}
+                    </select>
+                </div>`;
+
+                return html.replace('<div class="table-wrap">', barHtml + '<div class="table-wrap">');
+            };
+
+            // 3. Bungkus Tampilan Rekap Presensi (Panitia, Admin, Kepsek, Guru Pembimbing, Mitra Industri)
+            const prevRenderRekapPresensiGroup = window.renderRekapPresensiMasukPulang;
+            if (typeof prevRenderRekapPresensiGroup === 'function') {
+                window.renderRekapPresensiMasukPulang = function() {
+                    let html = prevRenderRekapPresensiGroup.apply(this, arguments);
+                    const selJur = window.selectedRekapPresensiKelas || "";
+                    html = injectCompactJurusanFilterForNonAdmin(html, 'presensi', selJur);
+                    return groupAndSortRenderedTableHtml(html, 'presensi', selJur);
+                };
+            }
+
+            // 4. Bungkus Tampilan Rekap Jurnal (Panitia, Admin, Kepsek, Guru Pembimbing, Mitra Industri)
+            const prevRenderRekapJurnalGroup = window.renderRekapJurnalAdmin;
+            if (typeof prevRenderRekapJurnalGroup === 'function') {
+                window.renderRekapJurnalAdmin = function() {
+                    let html = prevRenderRekapJurnalGroup.apply(this, arguments);
+                    const selJur = window.selectedRekapJurnalKelas || "";
+                    html = injectCompactJurusanFilterForNonAdmin(html, 'jurnal', selJur);
+                    return groupAndSortRenderedTableHtml(html, 'jurnal', selJur);
+                };
+            }
+
+            // 5. Bungkus Validasi / Pengesahan Jurnal (Guru Pembimbing & Mitra Industri)
+            window.selectedValidasiJurnalKelas = window.selectedValidasiJurnalKelas || "";
+            const prevRenderValidasiJurnalGroup = window.renderValidasiJurnalList;
+            if (typeof prevRenderValidasiJurnalGroup === 'function') {
+                window.renderValidasiJurnalList = function() {
+                    let html = prevRenderValidasiJurnalGroup.apply(this, arguments);
+                    const selJur = window.selectedValidasiJurnalKelas || "";
+                    html = injectCompactJurusanFilterForNonAdmin(html, 'validasi-jurnal', selJur);
+                    return groupAndSortRenderedTableHtml(html, 'validasi-jurnal', selJur);
+                };
+            }
+
+            // 6. Urutkan Riwayat Presensi & Jurnal pada Dashboard Siswa & Orang Tua (Hari/Tanggal -> Waktu Terawal)
+            const sortPersonalHistoryTable = function(html, isJurnal) {
+                if (!html || typeof html !== 'string' || !html.includes('<tbody>')) return html;
+                try {
+                    const container = document.createElement('div');
+                    container.innerHTML = html;
+                    const tbody = container.querySelector('table tbody');
+                    if (!tbody) return html;
+                    const rows = Array.from(tbody.querySelectorAll('tr'));
+                    if (rows.length <= 1) return html;
+
+                    const items = [];
+                    rows.forEach(tr => {
+                        if (tr.querySelector('.empty-placeholder')) return;
+                        const cells = Array.from(tr.children);
+                        const hasCb = !!(cells[0]?.querySelector('input[type="checkbox"]') && cells[0].textContent.trim() === '');
+                        const noIdx = hasCb ? 1 : 0;
+                        let tgl = "";
+                        let sec = 999999;
+
+                        if (!isJurnal) {
+                            // Kolom: No | Tipe | Tanggal | Jam | ...
+                            tgl = window.normalizeTanggalStr((cells[noIdx + 2]?.textContent || "").trim());
+                            sec = window.parseJamStrToSeconds((cells[noIdx + 3]?.textContent || "").trim());
+                        } else {
+                            // Kolom: [cb] | No | Hari/Tanggal | Uraian | ...
+                            const rawTgl = (cells[noIdx + 1]?.textContent || "").trim();
+                            const mTgl = rawTgl.match(/\d{4}-\d{2}-\d{2}/);
+                            tgl = mTgl ? mTgl[0] : window.normalizeTanggalStr(rawTgl);
+                            const uraian = (cells[noIdx + 2]?.textContent || "").trim();
+                            const matchJ = (window.cloudState.jurnal || []).find(j =>
+                                j && window.normalizeTanggalStr(j.tanggal, j.id) === tgl &&
+                                window.normalizeTextCompact(j.kegiatan).startsWith(window.normalizeTextCompact(uraian).substring(0, 18))
+                            );
+                            if (matchJ) {
+                                const tInfo = window.extractJurnalWitaTimeInfo(matchJ);
+                                sec = tInfo.sortSec;
+                                if (tInfo.hm && cells[noIdx + 1] && !cells[noIdx + 1].textContent.includes('WITA')) {
+                                    const d = document.createElement('div');
+                                    d.style.cssText = 'font-size:9.5px; color:#0284c7; font-weight:800; margin-top:2px;';
+                                    d.textContent = `⏰ ${tInfo.hm} WITA`;
+                                    cells[noIdx + 1].appendChild(d);
+                                }
+                            }
+                        }
+                        items.push({ tr, noIdx, tgl, sec });
+                    });
+
+                    if (items.length <= 1) return html;
+                    items.sort((a, b) => (b.tgl || "").localeCompare(a.tgl || "") || (a.sec - b.sec));
+                    tbody.innerHTML = '';
+                    items.forEach((it, idx) => {
+                        if (it.tr.children[it.noIdx]) it.tr.children[it.noIdx].textContent = String(idx + 1);
+                        tbody.appendChild(it.tr);
+                    });
+                    return container.innerHTML;
+                } catch (e) {
+                    return html;
+                }
+            };
+
+            const prevRenderPresensiSiswa = window.renderPresensiGPS;
+            if (typeof prevRenderPresensiSiswa === 'function') {
+                window.renderPresensiGPS = function() {
+                    return sortPersonalHistoryTable(prevRenderPresensiSiswa.apply(this, arguments), false);
+                };
+            }
+            const prevRenderPresensiOrtu = window.renderPresensiAnandaOnly;
+            if (typeof prevRenderPresensiOrtu === 'function') {
+                window.renderPresensiAnandaOnly = function() {
+                    return sortPersonalHistoryTable(prevRenderPresensiOrtu.apply(this, arguments), false);
+                };
+            }
+            const prevRenderJurnalSiswaSort = window.renderJurnalKegiatan;
+            if (typeof prevRenderJurnalSiswaSort === 'function') {
+                window.renderJurnalKegiatan = function() {
+                    return sortPersonalHistoryTable(prevRenderJurnalSiswaSort.apply(this, arguments), true);
+                };
+            }
+            const prevRenderJurnalOrtuSort = window.renderJurnalAnandaOnly;
+            if (typeof prevRenderJurnalOrtuSort === 'function') {
+                window.renderJurnalAnandaOnly = function() {
+                    return sortPersonalHistoryTable(prevRenderJurnalOrtuSort.apply(this, arguments), true);
+                };
+            }
+
+            // Catat jam WITA eksplisit pada jurnal baru yang baru disimpan agar pengurutan waktu selalu presisi
+            const prevSimpanJurnalJam = window.simpanJurnalBaru;
+            if (typeof prevSimpanJurnalJam === 'function') {
+                window.simpanJurnalBaru = async function() {
+                    const res = await prevSimpanJurnalJam.apply(this, arguments);
+                    if (Array.isArray(window.cloudState.jurnal) && window.cloudState.jurnal[0] && !window.cloudState.jurnal[0].jam) {
+                        window.cloudState.jurnal[0].jam = window.getWaktuWitaSekarang().jamStr;
+                    }
+                    return res;
+                };
+            }
+
+            // 7. Export Excel Presensi (Dikelompokkan per Jurusan -> Hari/Tanggal -> Waktu Terawal, Mengikuti Filter Aktif)
+            window.unduhExcelRekapMasukPulang = async function(mode = 'bulanan') {
+                if (typeof XLSX === 'undefined') return window.showModalInfo("Gagal", "Pustaka SheetJS belum dimuat");
+
+                const role = window.cloudState.activeRole || "panitia";
+                const profile = window.cloudState.userProfile || { nama: "" };
+                const todayStr = window.getTodayLocalWitaStr();
+                const targetDate = document.getElementById("filterTanggalPresensiHarian")?.value || window.selectedRekapPresensiDate || todayStr;
+                const targetMonth = document.getElementById("filterBulanExportPresensi")?.value || window.selectedRekapPresensiMonth || todayStr.substring(0, 7);
+                const filterKelas = window.selectedRekapPresensiKelas || "";
+                const filterIndustri = window.selectedRekapPresensiIndustri || "";
+                const filterSearch = (window.selectedRekapPresensiSearch || "").toLowerCase().trim();
+                const suffixJur = filterKelas ? `_${filterKelas.replace(/\s+/g, '_')}` : "";
+
+                const matchExportFilter = (namaSiswa, rawKelas, rawInd) => {
+                    const jur = window.getJurusanResmiUntukGrouping(rawKelas, namaSiswa);
+                    const info = window.getStudentPlacementInfo(namaSiswa);
+                    const indVal = (rawInd && rawInd !== '-' && rawInd !== 'Belum Ditentukan') ? rawInd : (info.industri || '-');
+                    if (filterKelas && jur !== filterKelas) return false;
+                    if (filterIndustri && !window.isIndustriMatch(indVal, filterIndustri) && indVal !== filterIndustri) return false;
+                    if (filterSearch && !String(namaSiswa || '').toLowerCase().includes(filterSearch)) return false;
+                    return true;
+                };
+
+                const allRoleAbsensi = window.filterAbsensiByRoleAndProfile(window.cloudState.absensi || [], role, profile);
+                const absensiOnTargetDate = allRoleAbsensi.filter(ab => ab && window.normalizeTanggalStr(ab.tanggal, ab.id) === targetDate);
+
+                // Mode Belum Presensi: urut berdasarkan Jurusan -> Hari/Tanggal -> Nama
+                if (mode === 'belum') {
+                    const { belumMasuk } = window.getDaftarSiswaBelumPresensiPadaTanggal(targetDate, role, profile, absensiOnTargetDate);
+                    const listBelum = belumMasuk
+                        .filter(s => matchExportFilter(s.nama, s.kelas, s.industri))
+                        .map(s => Object.assign({}, s, { jurusan: window.getJurusanResmiUntukGrouping(s.kelas, s.nama, s.nis), timeSec: 999999, timeSec2: 999999 }))
+                        .sort(window.compareRekapByJurusanTanggalWaktu);
+
+                    const wbBelum = XLSX.utils.book_new();
+                    const rowsBelum = [["No", "Jurusan / Kelas", "Hari / Tanggal", "Nama Siswa", "NIS", "Tempat PKL (Industri)", "Guru Pembimbing", "No HP / WA", "Status Kehadiran"]];
+                    listBelum.forEach((s, idx) => {
+                        rowsBelum.push([idx + 1, s.jurusan, s.tanggal, s.nama, s.nis, s.kelas, s.industri, s.guru, s.noHp, "Belum Presensi"]);
+                    });
+                    // Rapikan agar tepat 9 kolom sesuai header
+                    const cleanRowsBelum = [["No", "Jurusan / Kelas", "Hari / Tanggal", "Nama Siswa", "NIS", "Tempat PKL (Industri)", "Guru Pembimbing", "No HP / WA", "Status Kehadiran"]];
+                    listBelum.forEach((s, idx) => {
+                        cleanRowsBelum.push([idx + 1, s.jurusan, s.tanggal, s.nama, s.nis, s.industri, s.guru, s.noHp, "Belum Presensi"]);
+                    });
+                    XLSX.utils.book_append_sheet(wbBelum, XLSX.utils.aoa_to_sheet(cleanRowsBelum), `Belum_Presensi_${targetDate}`.substring(0, 31));
+                    XLSX.writeFile(wbBelum, `Rekap_Belum_Presensi_${targetDate}${suffixJur}_SMKN1_Marisa.xlsx`);
+                    return;
+                }
+
+                let filteredAbsensi = allRoleAbsensi;
+                if (mode === 'harian') filteredAbsensi = absensiOnTargetDate;
+                else if (mode === 'bulanan') filteredAbsensi = allRoleAbsensi.filter(ab => ab && String(window.normalizeTanggalStr(ab.tanggal, ab.id) || '').startsWith(targetMonth));
+
+                const pairMap = new Map();
+                filteredAbsensi.forEach(ab => {
+                    if (!ab || !ab.nama) return;
+                    const info = window.getStudentPlacementInfo(ab.nama, ab.user_id || ab.nis);
+                    const canonicalNama = (info && info.namaSiswa) ? info.namaSiswa : ab.nama;
+                    const kls = (ab.kelas && ab.kelas !== '-') ? ab.kelas : ((info && info.kelas && info.kelas !== '-') ? info.kelas : '-');
+                    const indName = (ab.industri && ab.industri !== '-' && ab.industri !== 'Belum Ditentukan') ? ab.industri : (info.industri || '-');
+                    if (!matchExportFilter(canonicalNama, kls, indName)) return;
+
+                    const sKey = window.normalizeTextCompact(canonicalNama);
+                    const tglNorm = window.normalizeTanggalStr(ab.tanggal, ab.id) || targetDate;
+                    const key = `${tglNorm}_${sKey}`;
+
+                    if (!pairMap.has(key)) {
+                        const guruName = (ab.guru && ab.guru !== '-' && ab.guru !== 'Belum Ditentukan') ? ab.guru : (info.guru || '-');
+                        const opsiInfo = window.normalisasiLabelTigaOpsiPresensi(ab.kategori_hadir, ab.status_validasi_lokasi);
+                        pairMap.set(key, {
+                            jurusan: window.getJurusanResmiUntukGrouping(kls, canonicalNama, info.nis || ab.nis),
+                            tanggal: tglNorm,
+                            nama: canonicalNama,
+                            nis: info.nis || ab.nis || '-',
+                            kelas: kls,
+                            industri: indName,
+                            guru: guruName,
+                            masukJam: '-',
+                            pulangJam: '-',
+                            timeSec: 999999,
+                            timeSec2: 999999,
+                            kategori: opsiInfo.label,
+                            alasanPresensi: ab.alasan_presensi || '-',
+                            statusValidasiLokasi: ab.status_validasi_lokasi || 'Valid (Di Area Industri)',
+                            namaLokasiAbsen: ab.nama_lokasi_absen || indName
+                        });
+                    }
+                    const entry = pairMap.get(key);
+                    const opsiAb = window.normalisasiLabelTigaOpsiPresensi(ab.kategori_hadir, ab.status_validasi_lokasi);
+                    if (window.normalisasiTipeAbsen(ab.tipe_absen) === 'Pulang') {
+                        entry.pulangJam = ab.jam ? `${ab.jam} WITA` : '-';
+                        entry.timeSec2 = window.parseJamStrToSeconds(ab.jam);
+                        if (opsiAb.kode !== 'hadir_lokasi') entry.kategori = opsiAb.label;
+                        if (ab.alasan_presensi) entry.alasanPresensi = ab.alasan_presensi;
+                        if (ab.status_validasi_lokasi && ab.status_validasi_lokasi.includes('Luar')) entry.statusValidasiLokasi = ab.status_validasi_lokasi;
+                    } else {
+                        entry.masukJam = ab.jam ? `${ab.jam} WITA` : '-';
+                        entry.timeSec = window.parseJamStrToSeconds(ab.jam);
+                        entry.kategori = opsiAb.label;
+                        if (ab.alasan_presensi) entry.alasanPresensi = ab.alasan_presensi;
+                        if (ab.status_validasi_lokasi) entry.statusValidasiLokasi = ab.status_validasi_lokasi;
+                        if (ab.nama_lokasi_absen) entry.namaLokasiAbsen = ab.nama_lokasi_absen;
+                    }
+                });
+
+                const sortedList = Array.from(pairMap.values()).sort(window.compareRekapByJurusanTanggalWaktu);
+
+                const data = [
+                    ["No", "Jurusan / Kelas", "Hari / Tanggal", "Jam Masuk", "Jam Pulang", "Nama Siswa", "NIS", "Tempat PKL (Industri)", "Guru Pembimbing", "Opsi Kategori Presensi", "Alasan / Keterangan", "Status Validasi Radius", "Nama Lokasi / Alamat GPS"]
+                ];
+                sortedList.forEach((item, idx) => {
+                    data.push([
+                        idx + 1,
+                        item.jurusan,
+                        item.tanggal,
+                        item.masukJam,
+                        item.pulangJam,
+                        item.nama,
+                        item.nis,
+                        item.industri,
+                        item.guru,
+                        item.kategori || 'Hadir di Lokasi Industri',
+                        item.alasanPresensi || '-',
+                        item.statusValidasiLokasi || 'Valid (Di Area Industri)',
+                        item.namaLokasiAbsen || item.industri || '-'
+                    ]);
+                });
+
+                const ws = XLSX.utils.aoa_to_sheet(data);
+                const wb = XLSX.utils.book_new();
+                const sheetTitle = mode === 'harian' ? `Presensi_${targetDate}` : (mode === 'bulanan' ? `Rekap_${targetMonth}` : 'Semua_Presensi');
+                XLSX.utils.book_append_sheet(wb, ws, sheetTitle.substring(0, 31));
+
+                const fileName = mode === 'harian'
+                    ? `Rekap_Presensi_Harian_${targetDate}${suffixJur}_SMKN1_Marisa.xlsx`
+                    : (mode === 'bulanan'
+                        ? `Rekap_Presensi_Bulanan_${targetMonth}${suffixJur}_SMKN1_Marisa.xlsx`
+                        : `Rekap_Presensi_Lengkap${suffixJur}_SMKN1_Marisa_${todayStr}.xlsx`);
+                XLSX.writeFile(wb, fileName);
+            };
+
+            // 8. Export Excel Jurnal (Dikelompokkan per Jurusan -> Hari/Tanggal -> Waktu Pengisian Terawal, Mengikuti Filter Aktif)
+            window.unduhExcelRekapJurnal = async function(mode = 'semua') {
+                if (typeof XLSX === 'undefined') return window.showModalInfo("Gagal", "Pustaka SheetJS belum dimuat");
+
+                const role = window.cloudState.activeRole || "panitia";
+                const profile = window.cloudState.userProfile || { nama: "" };
+                const filterKelas = window.selectedRekapJurnalKelas || "";
+                const filterIndustri = window.selectedRekapJurnalIndustri || "";
+                const filterSearch = (window.selectedRekapJurnalSearch || "").toLowerCase().trim();
+                const suffixJur = filterKelas ? `_${filterKelas.replace(/\s+/g, '_')}` : "";
+                let allJurnal = Array.isArray(window.cloudState.jurnal) ? [...window.cloudState.jurnal] : [];
+
+                if (role === 'guru') {
+                    const myMap = window.getMyGuruStudentsMap(profile.nama, profile.identitas);
+                    const mySiswaNames = Array.from(myMap.values()).map(s => s.nama);
+                    allJurnal = allJurnal.filter(j => j && j.siswa && (mySiswaNames.some(sn => window.isNameMatch(sn, j.siswa)) || (j.guru && window.isTeacherNameMatch(j.guru, profile.nama))));
+                } else if (role === 'industri') {
+                    const sMap = window.getMyIndustriStudents(profile.nama);
+                    const indSiswaNames = Array.from(sMap.values()).map(s => s.nama);
+                    allJurnal = allJurnal.filter(j => j && j.siswa && (indSiswaNames.some(sn => window.isNameMatch(sn, j.siswa)) || window.isIndustriMatch(j.industri, profile.nama)));
+                } else if (role === 'siswa') {
+                    const info = window.getStudentPlacementInfo(profile.nama, profile.identitas);
+                    allJurnal = allJurnal.filter(j => j && (window.isNameMatch(j.siswa, info.namaSiswa) || window.isNameMatch(j.siswa, profile.nama)));
+                }
+
+                const targetDate = window.selectedRekapJurnalDate || window.getTodayLocalWitaStr();
+                if (mode === 'harian') {
+                    allJurnal = allJurnal.filter(j => j && window.normalizeTanggalStr(j.tanggal, j.id) === targetDate);
+                }
+
+                const mapped = allJurnal.map(j => {
+                    const info = window.getStudentPlacementInfo(j.siswa, j.user_id);
+                    const kls = (j.kelas && j.kelas !== '-') ? j.kelas : ((info && info.kelas && info.kelas !== '-') ? info.kelas : '-');
+                    const jur = window.getJurusanResmiUntukGrouping(kls, j.siswa, j.user_id);
+                    const ind = (j.industri && j.industri !== '-' && j.industri !== 'DUDI Mitra') ? j.industri : (info.industri || '-');
+                    const tInfo = window.extractJurnalWitaTimeInfo(j);
+                    return {
+                        raw: j,
+                        info,
+                        jurusan: jur,
+                        tanggal: window.normalizeTanggalStr(j.tanggal, j.id) || j.tanggal || '-',
+                        waktuHm: tInfo.hm ? `${tInfo.hm} WITA` : '-',
+                        timeSec: tInfo.sortSec,
+                        timeSec2: 999999,
+                        nama: j.siswa || '-',
+                        industri: ind
+                    };
+                }).filter(it => {
+                    if (filterKelas && it.jurusan !== filterKelas) return false;
+                    if (filterIndustri && !window.isIndustriMatch(it.industri, filterIndustri) && it.industri !== filterIndustri) return false;
+                    if (filterSearch && !String(it.nama || '').toLowerCase().includes(filterSearch)) return false;
+                    return true;
+                }).sort(window.compareRekapByJurusanTanggalWaktu);
+
+                const data = [
+                    ["No", "Jurusan / Kelas", "Hari / Tanggal", "Waktu Kirim", "Nama Siswa", "Mitra Industri", "Guru Pembimbing", "Uraian Pekerjaan", "Kendala & Solusi", "Cap Stempel Industri", "Pengesahan Guru Pembimbing"]
+                ];
+                mapped.forEach((it, idx) => {
+                    const j = it.raw;
+                    const guruName = (j.guru && j.guru !== '-') ? j.guru : (it.info.guru || '-');
+                    const stempel = typeof window.ambilDataStempelJurnal === 'function' ? window.ambilDataStempelJurnal(j) : null;
+                    const guruSah = typeof window.ambilDataPengesahanGuruJurnal === 'function' ? window.ambilDataPengesahanGuruJurnal(j) : null;
+                    data.push([
+                        idx + 1,
+                        it.jurusan,
+                        it.tanggal,
+                        it.waktuHm,
+                        it.nama,
+                        it.industri,
+                        guruName,
+                        j.kegiatan || '-',
+                        j.kendala || '-',
+                        stempel ? `DISAHKAN CAP BASAH: ${stempel.namaIndustri} (${stempel.tanggal})` : 'Belum Dicap',
+                        guruSah ? 'Sudah Disahkan' : 'Belum Disahkan'
+                    ]);
+                });
+
+                const ws = XLSX.utils.aoa_to_sheet(data);
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws, "Rekap Jurnal Berstempel");
+                const suffix = mode === 'harian' ? targetDate : `Lengkap_${window.getTodayLocalWitaStr()}`;
+                XLSX.writeFile(wb, `Rekap_Jurnal_PKL${suffixJur}_SMKN1_Marisa_${suffix}.xlsx`);
+            };
+
+            // 9. Bungkus tampilan modal Export HTML & Print PDF agar tabel di dalamnya juga terkelompok per Jurusan -> Tanggal -> Waktu Terawal
+            const prevTampilkanExportHtmlModal = window.tampilkanModalExportHtmlDanPrintPdf;
+            if (typeof prevTampilkanExportHtmlModal === 'function') {
+                window.tampilkanModalExportHtmlDanPrintPdf = function(judulModal, fullHtmlDocument, fileNameHtml) {
+                    let processedDoc = fullHtmlDocument;
+                    try {
+                        const isJurnalDoc = /JURNAL/i.test(String(judulModal || "")) || /JURNAL/i.test(String(fileNameHtml || ""));
+                        const activeJurFilter = isJurnalDoc ? (window.selectedRekapJurnalKelas || "") : (window.selectedRekapPresensiKelas || "");
+                        const parser = new DOMParser();
+                        const doc = parser.parseFromString(fullHtmlDocument, 'text/html');
+                        const tables = doc.querySelectorAll('table');
+
+                        tables.forEach(tbl => {
+                            const tbody = tbl.querySelector('tbody');
+                            if (!tbody) return;
+                            const trs = Array.from(tbody.querySelectorAll('tr'));
+                            if (trs.length === 0 || (trs.length === 1 && trs[0].children.length === 1)) return;
+
+                            const colCount = tbl.querySelectorAll('thead th').length || trs[0].children.length || 6;
+                            const items = [];
+
+                            trs.forEach(tr => {
+                                const tds = Array.from(tr.children);
+                                if (tds.length < 4) return;
+                                // Deteksi format kolom (Sudah Presensi: No|Tgl|Nama(Kls)|Ind|Masuk|Pulang|Opsi ; Belum: No|Nama(Kls)|NIS|Ind|Guru|Status ; Jurnal: No|Tgl|Nama/Kls|Ind|Uraian|Cap|Guru)
+                                const c1Text = (tds[1]?.textContent || "").trim();
+                                const isTglInCol1 = /^\d{4}-\d{2}-\d{2}/.test(c1Text);
+                                const tgl = isTglInCol1 ? c1Text.substring(0, 10) : (window.selectedRekapPresensiDate || window.getTodayLocalWitaStr());
+                                const namaCell = isTglInCol1 ? tds[2] : tds[1];
+                                const namaBold = (namaCell?.querySelector('b')?.textContent || namaCell?.textContent || "").trim();
+                                const namaFull = (namaCell?.textContent || "").trim();
+                                const klsMatch = namaFull.match(/\(([^)]+)\)/) || (namaCell?.querySelector('span')?.textContent ? [null, namaCell.querySelector('span').textContent.trim()] : null);
+                                const jurusan = window.getJurusanResmiUntukGrouping(klsMatch ? klsMatch[1] : "", namaBold);
+
+                                if (activeJurFilter && jurusan !== activeJurFilter) return;
+
+                                let timeSec = 999999;
+                                let timeSec2 = 999999;
+                                if (!isJurnalDoc && isTglInCol1 && tds.length >= 6) {
+                                    timeSec = window.parseJamStrToSeconds((tds[4]?.textContent || "").trim());
+                                    timeSec2 = window.parseJamStrToSeconds((tds[5]?.textContent || "").trim());
+                                } else if (isJurnalDoc && tds.length >= 5) {
+                                    const uraianTxt = (tds[4]?.textContent || "").trim();
+                                    const matchJ = (window.cloudState.jurnal || []).find(j =>
+                                        j && window.normalizeTanggalStr(j.tanggal, j.id) === tgl &&
+                                        window.isNameMatch(j.siswa, namaBold) &&
+                                        window.normalizeTextCompact(j.kegiatan).startsWith(window.normalizeTextCompact(uraianTxt).substring(0, 18))
+                                    );
+                                    if (matchJ) {
+                                        const tInfo = window.extractJurnalWitaTimeInfo(matchJ);
+                                        timeSec = tInfo.sortSec;
+                                        if (tInfo.hm && !tds[1].textContent.includes('WITA')) {
+                                            tds[1].innerHTML += `<div style="font-size:9px; color:#0284c7; font-weight:bold;">${tInfo.hm} WITA</div>`;
+                                        }
+                                    }
+                                }
+
+                                items.push({ tr, jurusan, tanggal: tgl, timeSec, timeSec2, nama: namaBold });
+                            });
+
+                            if (items.length === 0) return;
+                            items.sort(window.compareRekapByJurusanTanggalWaktu);
+
+                            const countMap = {};
+                            items.forEach(it => { countMap[it.jurusan] = (countMap[it.jurusan] || 0) + 1; });
+
+                            tbody.innerHTML = '';
+                            let lastJur = null;
+                            let noIdx = 1;
+                            items.forEach(it => {
+                                if (it.jurusan !== lastJur) {
+                                    lastJur = it.jurusan;
+                                    const gTr = doc.createElement('tr');
+                                    gTr.innerHTML = `<td colspan="${colCount}" style="background:#dbeafe; color:#0369a1; font-weight:bold; font-size:11px; padding:6px 8px;">🎓 JURUSAN: ${it.jurusan} (${countMap[it.jurusan]} Data — Urut: Hari/Tanggal &amp; Waktu Terawal)</td>`;
+                                    tbody.appendChild(gTr);
+                                }
+                                if (it.tr.children[0]) it.tr.children[0].textContent = String(noIdx++);
+                                tbody.appendChild(it.tr);
+                            });
+                        });
+
+                        processedDoc = "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+                    } catch (e) {}
+
+                    return prevTampilkanExportHtmlModal.call(this, judulModal, processedDoc, fileNameHtml);
                 };
             }
         })();
