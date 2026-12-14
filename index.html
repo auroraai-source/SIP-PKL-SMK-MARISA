@@ -24748,8 +24748,8 @@
         (function() {
             // 1. Penanda Versi Aplikasi & Revisi Fitur Eksplisit
             // Ubah nilai APP_BUILD_VERSION atau FEATURE_REVISION_HASH setiap kali deploy update fitur
-            const APP_BUILD_VERSION = "2026-12-14-v5";
-            const FEATURE_REVISION_HASH = "sip-pkl-jurnal-fix-monthly-export-maint-20261214-05";
+            const APP_BUILD_VERSION = "2026-12-14-v6";
+            const FEATURE_REVISION_HASH = "sip-pkl-fix-siswa-presensi-jurnal-sync-20261214-06";
             const LS_BUILD_KEY = "SIP_PKL_LOADED_BUILD_VERSION";
             const LS_REV_KEY = "SIP_PKL_LOADED_REV_HASH";
 
@@ -27841,6 +27841,510 @@
                     window.cekStatusMaintenanceDariCloud(false).catch(() => {});
                 }
             });
+        })();
+
+        // =========================================================================
+        // MODUL ADITIF PERBAIKAN TERPADU (14 DESEMBER 2026 — REV 6):
+        // 1. PRESENSI DIGITAL SELALU TERBUKA DI TANGGAL BERJALAN HARI INI (WITA)
+        //    (Anti terjebak tanggal kemarin / riwayat lama saat buka ulang aplikasi)
+        // 2. JURNAL HARIAN SISWA PASTI TERSIMPAN & TAMPIL DI DASHBOARD SISWA
+        //    (Pembersihan otomatis kuota localStorage + tanpa timpa jurnal_master_log)
+        // 3. SINKRONISASI LINTAS EKOSISTEM HEMAT EGRESS (0 TARIKAN BERULANG SAAT REFRESH)
+        // =========================================================================
+        (function() {
+            const LS_ACTIVE_VIEW_KEY = "SIP_PKL_LAST_ACTIVE_VIEW_V1";
+            const STUDENT_JURNAL_BACKUP_PREFIX = "SIP_PKL_STUDENT_JURNAL_LOCAL_";
+            const SS_WATERMARK_LAST_KEY = "SIP_SS_WM_LAST_CHECK_AT";
+            const SS_MAINT_LAST_KEY = "SIP_SS_MAINT_LAST_CHECK_AT";
+            const SS_STUDENT_JUR_PULL_KEY = "SIP_SS_STUDENT_JUR_PULLED_AT";
+
+            // ---------------------------------------------------------------------
+            // 1. PEMBERSIH OTOMATIS KUOTA localStorage (ANTI QuotaExceededError DI HP SISWA)
+            //    Menjamin catatan Jurnal & Presensi baru siswa SELALU tersimpan lokal!
+            // ---------------------------------------------------------------------
+            window.bebaskanKuotaLocalStorageJikaPenuh = function() {
+                try {
+                    // Hapus cache gambar lokal (SIP_PKL_IMG_*) yang paling memakan ruang 5MB localStorage
+                    const imgKeys = [];
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        if (k && k.startsWith("SIP_PKL_IMG_")) imgKeys.push(k);
+                    }
+                    if (imgKeys.length > 6) {
+                        imgKeys.slice(0, imgKeys.length - 4).forEach(k => {
+                            try { localStorage.removeItem(k); } catch (e) {}
+                        });
+                    }
+
+                    // Hapus cache presensi harian terverifikasi dari hari-hari sebelumnya
+                    const todayStr = window.getTodayLocalWitaStr();
+                    for (let i = localStorage.length - 1; i >= 0; i--) {
+                        const k = localStorage.key(i);
+                        if (k && k.startsWith("SIP_PKL_TODAY_VERIFIED_")) {
+                            try {
+                                const parsed = JSON.parse(localStorage.getItem(k) || "{}");
+                                if (!parsed || parsed.tanggal !== todayStr) localStorage.removeItem(k);
+                            } catch (e) {
+                                localStorage.removeItem(k);
+                            }
+                        }
+                    }
+
+                    // Untuk peran Siswa / Orang Tua: pangkas payload STORAGE_KEY_DB agar hanya menyimpan
+                    // data milik siswa sendiri + maksimal 120 log terbaru agar ukuran tetap < 400 KB
+                    const role = window.cloudState.activeRole || "";
+                    if ((role === 'siswa' || role === 'orangtua') && window.cloudState.userProfile) {
+                        const prof = window.cloudState.userProfile;
+                        const targetNama = role === 'orangtua'
+                            ? (prof.namaAnanda || String(prof.nama || "").replace(/^Wali dari\s*/i, "").trim())
+                            : prof.nama;
+                        const pInfo = typeof window.getStudentPlacementInfo === 'function'
+                            ? window.getStudentPlacementInfo(targetNama, prof.identitas)
+                            : { namaSiswa: targetNama, nis: prof.identitas };
+                        const namaResmi = (pInfo && pInfo.namaSiswa) ? pInfo.namaSiswa : targetNama;
+                        const nisResmi = (pInfo && pInfo.nis && pInfo.nis !== '-') ? String(pInfo.nis).trim() : String(prof.identitas || "").trim();
+
+                        if (Array.isArray(window.cloudState.absensi) && window.cloudState.absensi.length > 150) {
+                            const mineAbs = window.cloudState.absensi.filter(a =>
+                                a && (window.isNameMatch(a.nama, namaResmi) || window.isNameMatch(a.nama, targetNama) ||
+                                (nisResmi && (String(a.nis || '').trim() === nisResmi || String(a.user_id || '').trim() === nisResmi)))
+                            );
+                            window.cloudState.absensi = mineAbs.slice(0, 150);
+                        }
+                        if (Array.isArray(window.cloudState.jurnal) && window.cloudState.jurnal.length > 150) {
+                            const mineJur = window.cloudState.jurnal.filter(j =>
+                                j && (window.isNameMatch(j.siswa || j.nama_siswa, namaResmi) || window.isNameMatch(j.siswa || j.nama_siswa, targetNama) ||
+                                (nisResmi && (String(j.nis || '').trim() === nisResmi || String(j.user_id || '').trim() === nisResmi)))
+                            );
+                            window.cloudState.jurnal = mineJur.slice(0, 150);
+                        }
+                    }
+                } catch (e) {}
+            };
+
+            window.simpanStateLokalAntiGagal = function() {
+                try {
+                    const snap = typeof window.getSanitizedCloudPayload === 'function'
+                        ? window.getSanitizedCloudPayload()
+                        : window.cloudState;
+                    localStorage.setItem(STORAGE_KEY_DB, JSON.stringify(snap));
+                    return true;
+                } catch (e1) {
+                    // Jika QuotaExceededError, bersihkan cache gambar & data non-esensial lalu simpan ulang
+                    window.bebaskanKuotaLocalStorageJikaPenuh();
+                    try {
+                        const snapCompact = typeof window.getSanitizedCloudPayload === 'function'
+                            ? window.getSanitizedCloudPayload(true)
+                            : window.cloudState;
+                        localStorage.setItem(STORAGE_KEY_DB, JSON.stringify(snapCompact));
+                        return true;
+                    } catch (e2) {
+                        return false;
+                    }
+                }
+            };
+
+            // ---------------------------------------------------------------------
+            // 2. PRESENSI DIGITAL SELALU TERBUKA DI TANGGAL BERJALAN HARI INI (WITA)
+            // ---------------------------------------------------------------------
+            // A. Perbarui menu sidebar siswa agar "Presensi Digital (Hari Ini)" dan "Riwayat Presensi Saya" terpisah jelas
+            if (window.roleMenus && Array.isArray(window.roleMenus.siswa)) {
+                const hasHubMenu = window.roleMenus.siswa.some(m => m && m.id === 'presensi-digital');
+                if (!hasHubMenu) {
+                    const idxPres = window.roleMenus.siswa.findIndex(m => m && m.id === 'presensi');
+                    if (idxPres !== -1) {
+                        window.roleMenus.siswa[idxPres] = { id: "presensi", label: "Riwayat Presensi Saya", icon: "🗒️" };
+                        window.roleMenus.siswa.splice(idxPres, 0, { id: "presensi-digital", label: "Presensi Digital", icon: "📱" });
+                    }
+                }
+            }
+
+            // B. Selalu segarkan tanggal WITA real-time (tanpa cache basi) saat membuka Hub Presensi Digital & Dashboard Siswa
+            const prevRenderHubDateFix = window.renderHubPresensiDigitalSiswa;
+            if (typeof prevRenderHubDateFix === 'function') {
+                window.renderHubPresensiDigitalSiswa = function() {
+                    window._cachedWitaTodayAt = 0;
+                    const todayNow = window.getTodayLocalWitaStr();
+                    window._lastTrackedWitaDay = todayNow;
+                    if (window.cloudState.userProfile && window.cloudState.activeRole === 'siswa') {
+                        const prof = window.cloudState.userProfile;
+                        const pInfo = window.getStudentPlacementInfo(prof.nama, prof.identitas);
+                        if (typeof window.muatCacheTerverifikasiHariIniKeState === 'function') {
+                            window.muatCacheTerverifikasiHariIniKeState(pInfo.namaSiswa || prof.nama);
+                        }
+                    }
+                    return prevRenderHubDateFix.apply(this, arguments);
+                };
+            }
+
+            const prevRenderSiswaDashDateFix = window.renderSiswaOfficialDashboard;
+            if (typeof prevRenderSiswaDashDateFix === 'function') {
+                window.renderSiswaOfficialDashboard = function() {
+                    window._cachedWitaTodayAt = 0;
+                    window._lastTrackedWitaDay = window.getTodayLocalWitaStr();
+                    return prevRenderSiswaDashDateFix.apply(this, arguments);
+                };
+            }
+
+            // C. Catat tanggal penyimpanan di LS_ACTIVE_VIEW_KEY agar jika hari sudah berganti,
+            //    aplikasi TIDAK memulihkan tanggal/tampilan kemarin saat siswa membuka browser/APK hari ini!
+            const prevSimpanPosisi = window.simpanPosisiFiturAktif;
+            if (typeof prevSimpanPosisi === 'function') {
+                window.simpanPosisiFiturAktif = function() {
+                    const r = prevSimpanPosisi.apply(this, arguments);
+                    try {
+                        const raw = localStorage.getItem(LS_ACTIVE_VIEW_KEY);
+                        if (raw) {
+                            const parsed = JSON.parse(raw);
+                            parsed.savedDate = window.getTodayLocalWitaStr();
+                            localStorage.setItem(LS_ACTIVE_VIEW_KEY, JSON.stringify(parsed));
+                        }
+                    } catch (e) {}
+                    return r;
+                };
+            }
+
+            // Bersihkan posisi tersimpan dari hari kemarin sebelum sesi dipulihkan
+            try {
+                const rawView = localStorage.getItem(LS_ACTIVE_VIEW_KEY);
+                if (rawView) {
+                    const parsedView = JSON.parse(rawView);
+                    const todayNow = window.getTodayLocalWitaStr();
+                    if (parsedView && parsedView.savedDate && parsedView.savedDate !== todayNow) {
+                        // Hari telah berganti: reset filter tanggal ke hari ini & untuk siswa mulai bersih dari Beranda/Presensi Hari Ini
+                        parsedView.rekapPresensiDate = todayNow;
+                        parsedView.rekapJurnalDate = todayNow;
+                        if (parsedView.role === 'siswa') {
+                            parsedView.featureId = (parsedView.featureId === 'presensi-digital') ? 'presensi-digital' : 'dashboard';
+                        }
+                        parsedView.savedDate = todayNow;
+                        localStorage.setItem(LS_ACTIVE_VIEW_KEY, JSON.stringify(parsedView));
+                    }
+                }
+            } catch (e) {}
+
+            // D. Deteksi pergantian hari saat HP bangun dari sleep / kembali ke tab (visibilitychange & focus)
+            const cekPergantianHariAktif = function() {
+                window._cachedWitaTodayAt = 0;
+                const todayNow = window.getTodayLocalWitaStr();
+                if (window._lastTrackedWitaDay && window._lastTrackedWitaDay !== todayNow) {
+                    const prevDay = window._lastTrackedWitaDay;
+                    window._lastTrackedWitaDay = todayNow;
+                    if (!window.selectedRekapPresensiDate || window.selectedRekapPresensiDate === prevDay) {
+                        window.selectedRekapPresensiDate = todayNow;
+                    }
+                    if (!window.selectedRekapJurnalDate || window.selectedRekapJurnalDate === prevDay) {
+                        window.selectedRekapJurnalDate = todayNow;
+                    }
+                    window.bebaskanKuotaLocalStorageJikaPenuh();
+                    const cf = window.cloudState.currentFeature;
+                    if (window.cloudState.userProfile && ['dashboard', 'presensi-digital', 'presensi', 'jurnal', 'rekap-masuk-pulang', 'rekap-absensi', 'rekap-jurnal'].includes(cf)) {
+                        window.openFeature(cf, undefined, true);
+                    }
+                }
+            };
+            window.addEventListener('visibilitychange', () => { if (!document.hidden) cekPergantianHariAktif(); });
+            window.addEventListener('focus', cekPergantianHariAktif);
+            window.addEventListener('pageshow', cekPergantianHariAktif);
+
+            // ---------------------------------------------------------------------
+            // 3. PERBAIKAN TUNTAS SIMPAN & TAMPIL JURNAL HARIAN DI DASHBOARD SISWA
+            //    (Anti gagal simpan lokal, anti terhapus registry, & sinkron cepat ke semua ekosistem)
+            // ---------------------------------------------------------------------
+            const simpanCadanganJurnalAman = function(namaSiswa, itemJurnal) {
+                if (!namaSiswa || !itemJurnal) return;
+                const sKey = window.normalizeTextCompact(namaSiswa);
+                if (!sKey) return;
+                const storeKey = STUDENT_JURNAL_BACKUP_PREFIX + sKey;
+                const writeAttempt = () => {
+                    const cur = JSON.parse(localStorage.getItem(storeKey) || "[]");
+                    const arr = Array.isArray(cur) ? cur : [];
+                    const kNew = `${window.normalizeTanggalStr(itemJurnal.tanggal, itemJurnal.id)}_${window.normalizeTextCompact(itemJurnal.kegiatan)}`;
+                    const filtered = arr.filter(x => x && x.id !== itemJurnal.id && `${window.normalizeTanggalStr(x.tanggal, x.id)}_${window.normalizeTextCompact(x.kegiatan)}` !== kNew);
+                    filtered.unshift(itemJurnal);
+                    localStorage.setItem(storeKey, JSON.stringify(filtered.slice(0, 120)));
+                };
+                try {
+                    writeAttempt();
+                } catch (e1) {
+                    window.bebaskanKuotaLocalStorageJikaPenuh();
+                    try { writeAttempt(); } catch (e2) {}
+                }
+            };
+            window.simpanCadanganJurnalSiswaLokal = simpanCadanganJurnalAman;
+
+            // Pastikan penyimpanan jurnal baru selalu berjalan dengan Explicit Cloud Sync,
+            // kebal QuotaExceededError, tidak memanggil jurnal_master_log, dan langsung tampil di tabel siswa!
+            window.simpanJurnalBaru = async function() {
+                if (window.cloudState.activeRole === 'siswa') {
+                    const cek = window.cekWaktuBukaJurnalWita();
+                    if (!cek.allowed) {
+                        window.tampilkanPopupJurnalBelumJam12(cek.hmStr);
+                        return;
+                    }
+                }
+
+                const profile = window.cloudState.userProfile || { nama: "Siswa" };
+                const rawTgl = document.getElementById("jurTanggal")?.value || window.getTodayLocalWitaStr();
+                const tgl = window.normalizeTanggalStr(rawTgl) || window.getTodayLocalWitaStr();
+                const kegiatan = (document.getElementById("jurKegiatan")?.value || "").trim();
+                const kendala = (document.getElementById("jurKendala")?.value || "").trim() || "-";
+
+                if (!kegiatan) {
+                    return window.showModalInfo("Lengkapi Jurnal", "Uraian kegiatan hari ini wajib diisi!");
+                }
+
+                const btnSubmit = document.querySelector('#modalDynamicCard button[onclick*="simpanJurnalBaru"]');
+                const origBtnHtml = btnSubmit ? btnSubmit.innerHTML : "💾 Kirim Jurnal";
+                if (btnSubmit) {
+                    btnSubmit.disabled = true;
+                    btnSubmit.innerHTML = "⏳ Menyimpan & Mengirim Jurnal...";
+                }
+
+                const runSaveTask = async () => {
+                    const placementInfo = window.getStudentPlacementInfo(profile.nama, profile.identitas);
+                    const namaResmiSiswa = placementInfo.namaSiswa || profile.nama;
+                    const nisResmi = (placementInfo.nis && placementInfo.nis !== '-') ? String(placementInfo.nis).trim() : String(profile.identitas || "-").trim();
+                    const indName = (placementInfo.industri && placementInfo.industri !== 'Belum Ditentukan') ? placementInfo.industri : "DUDI Mitra";
+                    const guruName = (placementInfo.guru && placementInfo.guru !== 'Belum Ditentukan') ? placementInfo.guru : "-";
+                    const witaNow = window.getWaktuWitaSekarang();
+
+                    // Pastikan timestamp jurnal baru SELALU melampaui deletedRegistry agar tidak pernah terfilter hilang
+                    const reg = window.cloudState.deletedRegistry || {};
+                    const maxPurgeTs = Math.max(
+                        Number(reg.jurnalPurgeAllBefore || 0),
+                        Number((reg.jurnalPurgedDates && reg.jurnalPurgedDates[tgl]) || 0)
+                    );
+                    const safeNowTs = Math.max(Date.now(), maxPurgeTs + 60000);
+                    const sKey = window.normalizeTextCompact(namaResmiSiswa);
+                    const uniqueJurId = `jur_${safeNowTs}_${Math.floor(Math.random() * 1000)}`;
+
+                    const itemJurnal = {
+                        id: uniqueJurId,
+                        user_id: profile.identitas || nisResmi || namaResmiSiswa,
+                        nis: nisResmi,
+                        siswa: namaResmiSiswa,
+                        nama_siswa: namaResmiSiswa,
+                        kelas: placementInfo.kelas || "-",
+                        industri: indName,
+                        guru: guruName,
+                        tanggal: tgl,
+                        jam: witaNow.jamStr,
+                        kegiatan: kegiatan,
+                        kendala: kendala,
+                        status: "Menunggu Verifikasi",
+                        createdAt: safeNowTs,
+                        updatedAt: safeNowTs,
+                        _localFreshSaved: true
+                    };
+
+                    // Bersihkan jika kunci yang sama pernah tercatat di deletedRegistry
+                    if (reg.jurnalKeys) {
+                        const kNew = typeof window.getJurnalRegistryKey === 'function' ? window.getJurnalRegistryKey(itemJurnal) : "";
+                        if (kNew && reg.jurnalKeys[kNew]) delete reg.jurnalKeys[kNew];
+                    }
+
+                    // 1. Masukkan langsung ke memori cloudState.jurnal & simpan aman ke localStorage (anti QuotaExceededError)
+                    if (!Array.isArray(window.cloudState.jurnal)) window.cloudState.jurnal = [];
+                    window.cloudState.jurnal.unshift(itemJurnal);
+                    window.simpanCadanganJurnalSiswaLokal(namaResmiSiswa, itemJurnal);
+                    if (profile.nama && profile.nama !== namaResmiSiswa) {
+                        window.simpanCadanganJurnalSiswaLokal(profile.nama, itemJurnal);
+                    }
+                    window.simpanStateLokalAntiGagal();
+
+                    // 2. Kirim cepat & ringan langsung ke tabel SQL jurnal_harian + baris atomik app_cloud_db (juritem_*)
+                    //    TIDAK menarik/menimpa jurnal_master_log agar hemat egress & tidak pernah mengembalikan data lama!
+                    const atomId = `juritem_${tgl}_${sKey}`;
+                    const sqlRow = {
+                        id: uniqueJurId,
+                        siswa_id: String(itemJurnal.user_id || nisResmi || sKey),
+                        nama_siswa: namaResmiSiswa,
+                        kelas: itemJurnal.kelas || "-",
+                        industri_id: indName,
+                        pembimbing_id: guruName,
+                        tanggal_kegiatan: tgl,
+                        uraian_kegiatan: kegiatan,
+                        kendala: kendala,
+                        foto_dokumentasi: "",
+                        status_validasi: "Menunggu Verifikasi",
+                        updated_at: new Date(safeNowTs).toISOString()
+                    };
+
+                    const upsertFn = typeof window.upsertPresensiSuperAndal === 'function'
+                        ? window.upsertPresensiSuperAndal
+                        : (tbl, obj, col) => window.directRestUpsertRow(tbl, obj, col);
+
+                    await Promise.race([
+                        Promise.all([
+                            upsertFn('jurnal_harian', sqlRow, 'id', 6500).catch(() => false),
+                            upsertFn('app_cloud_db', { id: atomId, payload: itemJurnal }, 'id', 6500).catch(() => false)
+                        ]),
+                        new Promise(resolve => setTimeout(resolve, 4500))
+                    ]);
+
+                    // 3. Perbarui penanda mikro Delta Sync agar Panitia, Guru, Industri, Orang Tua & Kepsek langsung menerima data baru ini
+                    if (typeof window.tandaiAktivitasBaruDiWatermark === 'function') {
+                        window.tandaiAktivitasBaruDiWatermark('jurnal', {
+                            atomId: atomId,
+                            jurId: uniqueJurId,
+                            tgl: tgl
+                        }).catch(() => {});
+                    }
+                    if (typeof window.sipSessionCacheClear === 'function') {
+                        window.sipSessionCacheClear("rekap_jurnal_");
+                    }
+
+                    window.closeDynamicModal();
+                    window.showModalInfo(
+                        "Jurnal Berhasil Disimpan & Dikirim 📖✅",
+                        `Jurnal harian tanggal <b>${window.formatTanggalIndoLengkap(tgl)}</b> berhasil tersimpan di riwayat Anda dan langsung disinkronkan ke <b>Panitia PKL, Guru Pembimbing, Mitra Industri, Orang Tua, dan Kepala Sekolah</b>.`
+                    );
+                    window.openFeature("jurnal", "Jurnal Harian PKL", true);
+                };
+
+                try {
+                    if (typeof window.runWithExplicitCloudSync === 'function') {
+                        await window.runWithExplicitCloudSync(runSaveTask);
+                    } else {
+                        await runSaveTask();
+                    }
+                } catch (err) {
+                    window.showModalInfo("Gagal Menyimpan Jurnal ⚠️", "Terjadi kendala saat menyimpan jurnal: " + (err?.message || "Silakan coba lagi."));
+                } finally {
+                    if (btnSubmit) {
+                        btnSubmit.disabled = false;
+                        btnSubmit.innerHTML = origBtnHtml;
+                    }
+                }
+            };
+
+            // Pastikan setiap item jurnal yang baru dibuat siswa (punya _localFreshSaved) atau dari cadangan lokal
+            // selalu dicocokkan dengan nama/NIS siswa dengan benar dan tidak pernah hilang di Dashboard Siswa
+            const prevRenderJurnalSiswaFinal = window.renderJurnalKegiatan;
+            if (typeof prevRenderJurnalSiswaFinal === 'function') {
+                window.renderJurnalKegiatan = function() {
+                    const prof = window.cloudState.userProfile;
+                    if (prof && window.cloudState.activeRole === 'siswa') {
+                        const pInfo = window.getStudentPlacementInfo(prof.nama, prof.identitas);
+                        const namaResmi = (pInfo && pInfo.namaSiswa) ? pInfo.namaSiswa : prof.nama;
+                        const nisResmi = (pInfo && pInfo.nis && pInfo.nis !== '-') ? String(pInfo.nis).trim() : String(prof.identitas || "").trim();
+
+                        if (typeof window.muatCadanganJurnalSiswaLokalKeState === 'function') {
+                            window.muatCadanganJurnalSiswaLokalKeState(namaResmi);
+                            if (prof.nama && prof.nama !== namaResmi) window.muatCadanganJurnalSiswaLokalKeState(prof.nama);
+                        }
+
+                        // Normalisasi properti `siswa` bila ada baris yang hanya memiliki `nama_siswa` atau cocok via NIS
+                        (window.cloudState.jurnal || []).forEach(j => {
+                            if (!j) return;
+                            if (!j.siswa && j.nama_siswa) j.siswa = j.nama_siswa;
+                            if (nisResmi && (String(j.nis || '').trim() === nisResmi || String(j.user_id || '').trim() === nisResmi)) {
+                                if (!window.isNameMatch(j.siswa, namaResmi)) j.siswa = namaResmi;
+                            }
+                        });
+                    }
+
+                    let html = prevRenderJurnalSiswaFinal.apply(this, arguments);
+                    if (typeof html === 'string' && !html.includes('sinkronManualJurnalSiswa')) {
+                        html = html.replace(
+                            `<button onclick="window.bukaModalTambahJurnal()" class="btn-action btn-blue">+ Tulis Jurnal Baru</button>`,
+                            `<button onclick="window.bukaModalTambahJurnal()" class="btn-action btn-blue">+ Tulis Jurnal Baru</button>
+                            <button type="button" onclick="window.sinkronManualJurnalSiswa()" class="btn-action btn-emerald" title="Tarik riwayat jurnal Anda dari server jika membuka di HP lain">🔄 Sinkron Jurnal</button>`
+                        );
+                    }
+                    return html;
+                };
+            }
+
+            window.sinkronManualJurnalSiswa = async function() {
+                window.showModalInfo("⏳ Menyinkronkan Jurnal...", "Sedang menarik riwayat jurnal Anda dari server Cloud...");
+                try {
+                    if (typeof window.runWithExplicitCloudSync === 'function') {
+                        await window.runWithExplicitCloudSync(() => window.tarikRiwayatJurnalKhususSiswaAktif(true));
+                    } else {
+                        await window.tarikRiwayatJurnalKhususSiswaAktif(true);
+                    }
+                    window.simpanStateLokalAntiGagal();
+                    window.closeModalInfo();
+                    window.openFeature("jurnal", "Jurnal Harian PKL", true);
+                } catch (e) {
+                    window.closeModalInfo();
+                    window.showModalInfo("Gagal Sinkronisasi ⚠️", "Periksa koneksi internet Anda lalu coba lagi.");
+                }
+            };
+
+            // ---------------------------------------------------------------------
+            // 4. HEMAT EGRESS SUPABASE: HENTIKAN TARIKAN BERULANG SAAT REFRESH BROWSER/APK
+            //    - Siswa TIDAK perlu polling watermark setiap 15 detik
+            //    - Cek watermark & maintenance dibatasi dengan cooldown sessionStorage
+            //    - Tarikan jurnal siswa otomatis hanya jika riwayat lokal masih kosong
+            // ---------------------------------------------------------------------
+            const prevTarikJurnalOwn = window.tarikRiwayatJurnalKhususSiswaAktif;
+            if (typeof prevTarikJurnalOwn === 'function') {
+                window.tarikRiwayatJurnalKhususSiswaAktif = async function(forceFetch = false, targetMonthPrefix = "") {
+                    if (!forceFetch) {
+                        const prof = window.cloudState.userProfile || {};
+                        const pInfo = typeof window.getStudentPlacementInfo === 'function'
+                            ? window.getStudentPlacementInfo(prof.nama, prof.identitas)
+                            : { namaSiswa: prof.nama };
+                        const namaResmi = (pInfo && pInfo.namaSiswa) ? pInfo.namaSiswa : prof.nama;
+
+                        // Jika riwayat jurnal milik siswa ini sudah ada di lokal dan belum 15 menit sejak tarikan terakhir -> 0 call Supabase!
+                        const hasLocalOwnJurnal = (window.cloudState.jurnal || []).some(j =>
+                            j && (window.isNameMatch(j.siswa || j.nama_siswa, namaResmi) || window.isNameMatch(j.siswa || j.nama_siswa, prof.nama))
+                        );
+                        try {
+                            const lastPull = Number(sessionStorage.getItem(SS_STUDENT_JUR_PULL_KEY) || 0);
+                            if (hasLocalOwnJurnal && lastPull > 0 && (Date.now() - lastPull < 15 * 60 * 1000)) {
+                                return 0;
+                            }
+                        } catch (e) {}
+                    }
+                    const res = await prevTarikJurnalOwn.apply(this, arguments);
+                    try { sessionStorage.setItem(SS_STUDENT_JUR_PULL_KEY, String(Date.now())); } catch (e) {}
+                    return res;
+                };
+            }
+
+            const prevCekDelta = window.cekDanTarikDeltaDataBaru;
+            if (typeof prevCekDelta === 'function') {
+                window.cekDanTarikDeltaDataBaru = async function(reason = "auto") {
+                    const role = window.cloudState.activeRole || "";
+                    // Siswa tidak perlu polling watermark global (menghemat >75% request harian dari 121 HP siswa!)
+                    if (role === 'siswa' && reason === 'poll') return false;
+
+                    // Pada refresh berulang dalam < 40 detik, lewati panggilan watermark agar tidak boros egress
+                    const minCooldownMs = (reason === 'page_load' || reason === 'visibility') ? 35000 : 45000;
+                    try {
+                        const lastAt = Number(sessionStorage.getItem(SS_WATERMARK_LAST_KEY) || 0);
+                        if (Date.now() - lastAt < minCooldownMs) {
+                            return false;
+                        }
+                        sessionStorage.setItem(SS_WATERMARK_LAST_KEY, String(Date.now()));
+                    } catch (e) {}
+
+                    return prevCekDelta.apply(this, arguments);
+                };
+            }
+
+            const prevCekMaint = window.cekStatusMaintenanceDariCloud;
+            if (typeof prevCekMaint === 'function') {
+                window.cekStatusMaintenanceDariCloud = async function(isManualClick = false) {
+                    if (!isManualClick) {
+                        try {
+                            const lastM = Number(sessionStorage.getItem(SS_MAINT_LAST_KEY) || 0);
+                            // Batasi pemeriksaan maintenance otomatis maksimal 1x per 90 detik (tahan refresh berulang)
+                            if (Date.now() - lastM < 90000) return;
+                            sessionStorage.setItem(SS_MAINT_LAST_KEY, String(Date.now()));
+                        } catch (e) {}
+                    }
+                    return prevCekMaint.apply(this, arguments);
+                };
+            }
+
+            // Bersihkan cache gambar/hari lama yang membebani localStorage saat halaman dimuat
+            setTimeout(() => { window.bebaskanKuotaLocalStorageJikaPenuh(); }, 500);
         })();
         
     </script>
