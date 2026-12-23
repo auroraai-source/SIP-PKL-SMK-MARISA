@@ -12490,6 +12490,9 @@
 
         window.ubahBulanExportRekapPresensi = function(blnBaru) {
             window.selectedRekapPresensiMonth = blnBaru || window.getCurrentMonthLocalWitaStr();
+            if (window.cloudState.currentFeature === 'rekap-masuk-pulang' || window.cloudState.currentFeature === 'rekap-absensi') {
+                window.openFeature(window.cloudState.currentFeature, "Rekap Presensi", true);
+            }
         };
 
         window.segarkanDataPresensiDariCloud = async function() {
@@ -12841,19 +12844,16 @@
 
                     <div style="${isAdminKepsekPanitia ? 'padding-top:10px; border-top:1.5px dashed #bae6fd;' : ''} display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                            <span style="font-size:11.5px; font-weight:900; color:#15803d;">📦 Arsip & Export Utuh (Semua Data):</span>
+                            <span style="font-size:11.5px; font-weight:900; color:#15803d;">📦 Arsip &amp; Export Bulanan:</span>
                             <input type="month" id="filterBulanExportPresensi" value="${activeMonth}" onchange="window.ubahBulanExportRekapPresensi(this.value)" class="form-control" style="width:auto; padding:6px 10px; font-size:12px; font-weight:850; color:#0f172a; background:#ffffff;">
-                            <span style="font-size:10.5px; color:#475569; font-weight:750;">(${monthlyStoredCount} Rekaman di Bulan Ini)</span>
+                            <span style="font-size:10.5px; color:#475569; font-weight:750;">(${monthlyStoredCount} Rekaman di Bulan ${activeMonth})</span>
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
                             <button type="button" onclick="window.unduhExcelRekapMasukPulang('bulanan')" class="btn-action btn-emerald" style="font-size:11px; font-weight:900; padding:8px 12px;">
                                 📊 Export Excel Bulanan (${activeMonth})
                             </button>
-                            <button type="button" onclick="window.unduhExcelRekapMasukPulang('semua')" class="btn-action btn-amber" style="font-size:11px; font-weight:900; padding:8px 12px;">
-                                📦 Export Excel Semua Tanggal (${allRoleAbsensi.length})
-                            </button>
-                            <button type="button" onclick="window.exportHtmlDanPrintPdfRekapPresensi('semua')" class="btn-action btn-red" style="font-size:11px; font-weight:900; padding:8px 12px;">
-                                🌐 Export HTML &amp; Print PDF Utuh
+                            <button type="button" onclick="window.exportHtmlDanPrintPdfRekapPresensi('bulanan')" class="btn-action btn-red" style="font-size:11px; font-weight:900; padding:8px 12px;">
+                                🌐 Export HTML &amp; Print PDF Bulanan (${activeMonth})
                             </button>
                         </div>
                     </div>
@@ -26348,6 +26348,7 @@
                         const tables = doc.querySelectorAll('table');
 
                         tables.forEach(tbl => {
+                            if (tbl.getAttribute('data-matrix-bulanan') === 'true') return;
                             const tbody = tbl.querySelector('tbody');
                             if (!tbody) return;
                             const trs = Array.from(tbody.querySelectorAll('tr'));
@@ -28345,6 +28346,372 @@
 
             // Bersihkan cache gambar/hari lama yang membebani localStorage saat halaman dimuat
             setTimeout(() => { window.bebaskanKuotaLocalStorageJikaPenuh(); }, 500);
+        })();
+
+        // =========================================================================
+        // MODUL ADITIF: EXPORT MATRIKS BULANAN PRESENSI (EXCEL & HTML / PRINT PDF)
+        // Format: No | Nama Siswa | Kelas/Jurusan | Tempat PKL | [Semua Tanggal Aktif di Bulan Tersebut: Datang & Pulang]
+        // =========================================================================
+        (function() {
+            const BULAN_PENDEK_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+            const BULAN_PANJANG_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+            const MATRIX_COLS_SQL = "id,siswa_id,nama_siswa,kelas,industri_id,pembimbing_id,tanggal_siklus,status_kehadiran,waktu_masuk,jam_masuk,waktu_pulang,jam_pulang";
+
+            const formatHeaderTglRingkas = (ymd) => {
+                const parts = String(ymd || "").split("-");
+                if (parts.length !== 3) return ymd;
+                const d = parts[2];
+                const mIdx = parseInt(parts[1], 10) - 1;
+                return `${d} ${BULAN_PENDEK_ID[mIdx] || parts[1]}`;
+            };
+
+            const formatNamaBulanTahun = (ym) => {
+                const parts = String(ym || "").split("-");
+                if (parts.length !== 2) return ym;
+                const mIdx = parseInt(parts[1], 10) - 1;
+                return `${BULAN_PANJANG_ID[mIdx] || parts[1]} ${parts[0]}`;
+            };
+
+            // Tarik ringan khusus 1 bulan terpilih dari Supabase (tanpa foto Base64, di-cache 5 menit)
+            window.tarikDataPresensiSatuBulanRingan = async function(targetMonth) {
+                if (!targetMonth || !/^\d{4}-\d{2}$/.test(targetMonth)) return;
+                const cacheKey = `export_presensi_bulan_${targetMonth}`;
+                if (typeof window.sipSessionCacheGet === 'function') {
+                    const c = window.sipSessionCacheGet(cacheKey, 5 * 60 * 1000);
+                    if (c.hit) return;
+                }
+
+                if (!window.supabaseClient && typeof window.inisialisasiSupabaseClient === 'function') {
+                    window.inisialisasiSupabaseClient();
+                }
+                if (!window.supabaseClient) return;
+
+                try {
+                    const collected = [];
+                    const { data: sqlRows, error: sqlErr } = await window.supabaseClient
+                        .from('riwayat_presensi')
+                        .select(MATRIX_COLS_SQL)
+                        .like('tanggal_siklus', `${targetMonth}%`)
+                        .order('tanggal_siklus', { ascending: true })
+                        .limit(2000);
+
+                    if (!sqlErr && Array.isArray(sqlRows) && sqlRows.length > 0) {
+                        collected.push(...window.konversiBarisRiwayatPresensiKeAbsensi(sqlRows));
+                    }
+
+                    const { data: atomRows, error: atomErr } = await window.supabaseClient
+                        .from('app_cloud_db')
+                        .select('id, payload')
+                        .like('id', `absitem_${targetMonth}%`)
+                        .limit(2000);
+
+                    if (!atomErr && Array.isArray(atomRows)) {
+                        atomRows.forEach(r => {
+                            if (r && r.payload && r.payload.nama) {
+                                const ringkas = Object.assign({}, r.payload);
+                                ringkas.foto_selfie = "";
+                                ringkas.foto_url = "";
+                                collected.push(ringkas);
+                            }
+                        });
+                    }
+
+                    if (collected.length > 0) {
+                        const aligned = typeof window.selaraskanNamaRecordPresensiDenganMaster === 'function'
+                            ? window.selaraskanNamaRecordPresensiDenganMaster(collected)
+                            : collected;
+                        aligned.forEach(item => {
+                            if (!item) return;
+                            item.tipe_absen = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(item.tipe_absen) : (item.tipe_absen || 'Masuk');
+                            item.tanggal = window.normalizeTanggalStr(item.tanggal, item.id) || item.tanggal;
+                        });
+                        window.cloudState.absensi = window.mergeUniqueArrayById(
+                            aligned,
+                            window.cloudState.absensi || [],
+                            (a) => `${window.normalizeTextCompact(a.nama)}_${window.normalizeTanggalStr(a.tanggal, a.id)}_${window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(a.tipe_absen) : (a.tipe_absen || 'Masuk')}`
+                        );
+                        if (typeof window.terapkanRegistryPenghapusanGlobal === 'function') {
+                            window.terapkanRegistryPenghapusanGlobal();
+                        }
+                    }
+
+                    if (typeof window.sipSessionCacheSet === 'function') {
+                        window.sipSessionCacheSet(cacheKey, true);
+                    }
+                } catch (e) {}
+            };
+
+            // Susun struktur Matriks Bulanan:
+            // - Hanya periode bulan terpilih (targetMonth)
+            // - Hanya tanggal-tanggal yang memiliki aktivitas presensi pada bulan tersebut
+            // - 1 baris per siswa: No | Nama Siswa | Kelas/Jurusan | Tempat PKL | [Waktu Datang & Pulang tiap tanggal aktif]
+            window.susunMatriksPresensiBulanan = function(targetMonth, role, profile) {
+                const filterKelas = window.selectedRekapPresensiKelas || "";
+                const filterIndustri = window.selectedRekapPresensiIndustri || "";
+                const filterSearch = (window.selectedRekapPresensiSearch || "").toLowerCase().trim();
+
+                const allRoleAbsensi = window.filterAbsensiByRoleAndProfile(window.cloudState.absensi || [], role, profile);
+                const monthAbsensi = allRoleAbsensi.filter(ab => {
+                    if (!ab || !ab.nama) return false;
+                    const tgl = window.normalizeTanggalStr(ab.tanggal, ab.id) || "";
+                    return tgl.startsWith(targetMonth);
+                });
+
+                const activeDatesSet = new Set();
+                const studentMap = new Map();
+
+                monthAbsensi.forEach(ab => {
+                    const info = window.getStudentPlacementInfo(ab.nama, ab.user_id || ab.nis);
+                    const canonicalNama = (info && info.namaSiswa) ? info.namaSiswa : ab.nama;
+                    const rawKelas = (ab.kelas && ab.kelas !== '-') ? ab.kelas : ((info && info.kelas && info.kelas !== '-') ? info.kelas : '-');
+                    const jurusan = typeof window.getJurusanResmiUntukGrouping === 'function'
+                        ? window.getJurusanResmiUntukGrouping(rawKelas, canonicalNama, info?.nis || ab.nis)
+                        : rawKelas;
+                    const indName = (ab.industri && ab.industri !== '-' && ab.industri !== 'Belum Ditentukan')
+                        ? ab.industri
+                        : ((info && info.industri && info.industri !== 'Belum Ditentukan') ? info.industri : '-');
+
+                    if (filterKelas && jurusan !== filterKelas) return;
+                    if (filterIndustri && !window.isIndustriMatch(indName, filterIndustri) && indName !== filterIndustri) return;
+                    if (filterSearch && !String(canonicalNama || '').toLowerCase().includes(filterSearch)) return;
+
+                    const tglNorm = window.normalizeTanggalStr(ab.tanggal, ab.id);
+                    if (!tglNorm || !tglNorm.startsWith(targetMonth)) return;
+
+                    activeDatesSet.add(tglNorm);
+
+                    const sKey = window.normalizeTextCompact(canonicalNama);
+                    if (!studentMap.has(sKey)) {
+                        studentMap.set(sKey, {
+                            nama: canonicalNama,
+                            jurusan: jurusan,
+                            kelas: rawKelas,
+                            industri: indName,
+                            byDate: {}
+                        });
+                    }
+                    const stu = studentMap.get(sKey);
+                    if (!stu.byDate[tglNorm]) {
+                        stu.byDate[tglNorm] = { masuk: "", pulang: "" };
+                    }
+
+                    const tipe = window.normalisasiTipeAbsen ? window.normalisasiTipeAbsen(ab.tipe_absen) : (ab.tipe_absen || 'Masuk');
+                    const jamClean = ab.jam ? String(ab.jam).replace(/\s*WITA\s*/gi, '').trim() : "";
+                    if (tipe === 'Pulang') {
+                        if (jamClean) stu.byDate[tglNorm].pulang = jamClean;
+                    } else {
+                        if (jamClean) stu.byDate[tglNorm].masuk = jamClean;
+                    }
+                });
+
+                const activeDates = Array.from(activeDatesSet).sort((a, b) => a.localeCompare(b));
+                const students = Array.from(studentMap.values()).sort((a, b) => {
+                    const rA = typeof window.getJurusanOrderRank === 'function' ? window.getJurusanOrderRank(a.jurusan) : 999;
+                    const rB = typeof window.getJurusanOrderRank === 'function' ? window.getJurusanOrderRank(b.jurusan) : 999;
+                    if (rA !== rB) return rA - rB;
+                    if (a.jurusan !== b.jurusan) return String(a.jurusan).localeCompare(String(b.jurusan));
+                    return String(a.nama).localeCompare(String(b.nama));
+                });
+
+                return {
+                    targetMonth,
+                    labelBulan: formatNamaBulanTahun(targetMonth),
+                    activeDates,
+                    students,
+                    filterKelas
+                };
+            };
+
+            // 1. Override Export Excel khusus mode 'bulanan' (Format Matriks 1 Bulan)
+            const prevUnduhExcelRekap = window.unduhExcelRekapMasukPulang;
+            window.unduhExcelRekapMasukPulang = async function(mode = 'bulanan') {
+                if (mode !== 'bulanan') {
+                    return prevUnduhExcelRekap.apply(this, arguments);
+                }
+                if (typeof XLSX === 'undefined') {
+                    return window.showModalInfo("Gagal", "Pustaka SheetJS belum dimuat.");
+                }
+
+                const role = window.cloudState.activeRole || "panitia";
+                const profile = window.cloudState.userProfile || { nama: "" };
+                const todayStr = window.getTodayLocalWitaStr();
+                const targetMonth = document.getElementById("filterBulanExportPresensi")?.value || window.selectedRekapPresensiMonth || todayStr.substring(0, 7);
+                window.selectedRekapPresensiMonth = targetMonth;
+
+                window.showModalInfo("⏳ Menyiapkan Export Excel Bulanan...", `Mengumpulkan seluruh aktivitas presensi periode <b>${formatNamaBulanTahun(targetMonth)}</b>...`);
+                await Promise.race([
+                    window.tarikDataPresensiSatuBulanRingan(targetMonth),
+                    new Promise(r => setTimeout(r, 4500))
+                ]);
+                window.closeModalInfo();
+
+                const matrix = window.susunMatriksPresensiBulanan(targetMonth, role, profile);
+                if (matrix.students.length === 0 || matrix.activeDates.length === 0) {
+                    return window.showModalInfo(
+                        "Belum Ada Aktivitas Presensi 📅",
+                        `Tidak ditemukan catatan presensi pada periode <b>${matrix.labelBulan}</b>.`
+                    );
+                }
+
+                const headerRow = [
+                    "No",
+                    "Nama Siswa",
+                    "Kelas / Jurusan",
+                    "Tempat PKL",
+                    ...matrix.activeDates.map(d => `${formatHeaderTglRingkas(d)} (D / P)`)
+                ];
+
+                const sheetData = [
+                    [`REKAPITULASI PRESENSI BULANAN SISWA PKL — ${matrix.labelBulan.toUpperCase()}`],
+                    [`SMK Negeri 1 Marisa | Total Siswa: ${matrix.students.length} | Hari Aktif Presensi: ${matrix.activeDates.length} Hari | Format: D = Datang, P = Pulang (WITA)`],
+                    [],
+                    headerRow
+                ];
+
+                matrix.students.forEach((stu, idx) => {
+                    const row = [
+                        idx + 1,
+                        stu.nama,
+                        stu.jurusan,
+                        stu.industri
+                    ];
+                    matrix.activeDates.forEach(tgl => {
+                        const rec = stu.byDate[tgl];
+                        if (!rec || (!rec.masuk && !rec.pulang)) {
+                            row.push("-");
+                        } else {
+                            row.push(`D: ${rec.masuk || '-'} | P: ${rec.pulang || '-'}`);
+                        }
+                    });
+                    sheetData.push(row);
+                });
+
+                const ws = XLSX.utils.aoa_to_sheet(sheetData);
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws, `Rekap_${targetMonth}`.substring(0, 31));
+                const suffixJur = matrix.filterKelas ? `_${matrix.filterKelas.replace(/\s+/g, '_')}` : "";
+                XLSX.writeFile(wb, `Rekap_Presensi_Bulanan_${targetMonth}${suffixJur}_SMKN1_Marisa.xlsx`);
+            };
+
+            // 2. Override Export HTML & Print PDF khusus mode 'bulanan' (Format Matriks 1 Bulan Landscape)
+            const prevExportHtmlPresensi = window.exportHtmlDanPrintPdfRekapPresensi;
+            window.exportHtmlDanPrintPdfRekapPresensi = async function(mode = 'harian') {
+                if (mode !== 'bulanan') {
+                    return prevExportHtmlPresensi.apply(this, arguments);
+                }
+
+                const role = window.cloudState.activeRole || "panitia";
+                const profile = window.cloudState.userProfile || { nama: "" };
+                const todayStr = window.getTodayLocalWitaStr();
+                const targetMonth = document.getElementById("filterBulanExportPresensi")?.value || window.selectedRekapPresensiMonth || todayStr.substring(0, 7);
+                window.selectedRekapPresensiMonth = targetMonth;
+
+                window.showModalInfo("⏳ Menyiapkan Laporan Bulanan HTML & PDF...", `Mengumpulkan seluruh aktivitas presensi periode <b>${formatNamaBulanTahun(targetMonth)}</b>...`);
+                await Promise.race([
+                    window.tarikDataPresensiSatuBulanRingan(targetMonth),
+                    new Promise(r => setTimeout(r, 4500))
+                ]);
+                window.closeModalInfo();
+
+                const matrix = window.susunMatriksPresensiBulanan(targetMonth, role, profile);
+                if (matrix.students.length === 0 || matrix.activeDates.length === 0) {
+                    return window.showModalInfo(
+                        "Belum Ada Aktivitas Presensi 📅",
+                        `Tidak ditemukan catatan presensi pada periode <b>${matrix.labelBulan}</b>.`
+                    );
+                }
+
+                const dateHeadersHtml = matrix.activeDates.map(d =>
+                    `<th style="text-align:center; white-space:nowrap; min-width:58px;">${formatHeaderTglRingkas(d)}<br><span style="font-size:8.5px; font-weight:normal; color:#334155;">D / P</span></th>`
+                ).join('');
+
+                let bodyRowsHtml = "";
+                let lastJurusan = null;
+                let noUrut = 1;
+                const totalCols = 4 + matrix.activeDates.length;
+
+                matrix.students.forEach(stu => {
+                    if (stu.jurusan !== lastJurusan) {
+                        lastJurusan = stu.jurusan;
+                        const countJur = matrix.students.filter(x => x.jurusan === lastJurusan).length;
+                        bodyRowsHtml += `<tr><td colspan="${totalCols}" style="background:#dbeafe; color:#0369a1; font-weight:bold; font-size:10.5px; padding:5px 8px;">🎓 JURUSAN: ${lastJurusan} (${countJur} Siswa)</td></tr>`;
+                    }
+
+                    const dateCellsHtml = matrix.activeDates.map(tgl => {
+                        const rec = stu.byDate[tgl];
+                        if (!rec || (!rec.masuk && !rec.pulang)) {
+                            return `<td style="text-align:center; color:#94a3b8;">-</td>`;
+                        }
+                        const dTxt = rec.masuk ? `<div style="color:#15803d; font-weight:bold;">D: ${rec.masuk}</div>` : `<div style="color:#dc2626;">D: -</div>`;
+                        const pTxt = rec.pulang ? `<div style="color:#0369a1; font-weight:bold;">P: ${rec.pulang}</div>` : `<div style="color:#d97706;">P: -</div>`;
+                        return `<td style="text-align:center; white-space:nowrap; font-size:9.5px; line-height:1.3;">${dTxt}${pTxt}</td>`;
+                    }).join('');
+
+                    bodyRowsHtml += `<tr>
+                        <td style="text-align:center;">${noUrut++}</td>
+                        <td style="white-space:nowrap;"><b>${stu.nama}</b></td>
+                        <td style="white-space:nowrap;">${stu.jurusan}</td>
+                        <td style="min-width:120px;">${stu.industri}</td>
+                        ${dateCellsHtml}
+                    </tr>`;
+                });
+
+                const suffixJur = matrix.filterKelas ? `_${matrix.filterKelas.replace(/\s+/g, '_')}` : "";
+                const judulUtama = `REKAPITULASI PRESENSI BULANAN SISWA PKL — ${matrix.labelBulan.toUpperCase()}`;
+                const fileNameHtml = `Rekap_Presensi_Bulanan_${targetMonth}${suffixJur}_SMKN1_Marisa.html`;
+
+                const fullDoc = `<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>${judulUtama} - SMKN 1 Marisa</title>
+    <style>
+        @page { size: landscape; margin: 10mm; }
+        body { font-family: Arial, Helvetica, sans-serif; font-size: 10px; padding: 14px; color: #0f172a; background: #ffffff; margin: 0; }
+        .kop-header { text-align: center; border-bottom: 3px double #0f172a; padding-bottom: 8px; margin-bottom: 12px; }
+        .kop-header h2 { margin: 0; font-size: 15px; letter-spacing: 0.4px; }
+        .kop-header p { margin: 3px 0 0; font-size: 10.5px; color: #334155; }
+        .btn-print-inline { background:#dc2626; color:#fff; border:none; border-radius:8px; padding:7px 14px; font-size:11.5px; font-weight:bold; cursor:pointer; margin-top:8px; }
+        .table-scroll { width: 100%; overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { border: 1px solid #94a3b8; padding: 4px 6px; text-align: left; vertical-align: middle; }
+        th { background: #e0f2fe; font-weight: bold; color: #0f172a; }
+        tr:nth-child(even) { background: #f8fafc; }
+        @media print { .no-print { display: none !important; } body { padding: 0; } }
+    </style>
+</head>
+<body>
+    <div class="kop-header">
+        <h2>${judulUtama}</h2>
+        <p><b>SMK NEGERI 1 MARISA</b> &bull; Sistem Informasi Pengelolaan PKL (SIP-PKL)</p>
+        <p>Periode: <b>${matrix.labelBulan}</b> &bull; Total Siswa Aktif: <b>${matrix.students.length} Siswa</b> &bull; Hari Aktif Presensi: <b>${matrix.activeDates.length} Hari</b> &bull; Dicetak: ${todayStr} WITA</p>
+        <p style="font-size:9.5px; color:#475569;">Keterangan: <b>D</b> = Jam Datang/Masuk (WITA) &bull; <b>P</b> = Jam Pulang (WITA)</p>
+        <button type="button" class="btn-print-inline no-print" onclick="window.print()">🖨️ Print / Simpan PDF (Landscape)</button>
+    </div>
+    <div class="table-scroll">
+        <table data-matrix-bulanan="true">
+            <thead>
+                <tr>
+                    <th style="width:28px; text-align:center;">No</th>
+                    <th>Nama Siswa</th>
+                    <th>Kelas / Jurusan</th>
+                    <th>Tempat PKL</th>
+                    ${dateHeadersHtml}
+                </tr>
+            </thead>
+            <tbody>
+                ${bodyRowsHtml}
+            </tbody>
+        </table>
+    </div>
+</body>
+</html>`;
+
+                if (typeof window.tampilkanModalExportHtmlDanPrintPdf === 'function') {
+                    window.tampilkanModalExportHtmlDanPrintPdf(judulUtama, fullDoc, fileNameHtml);
+                }
+            };
         })();
         
     </script>
