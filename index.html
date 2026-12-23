@@ -12852,8 +12852,8 @@
                             <button type="button" onclick="window.unduhExcelRekapMasukPulang('bulanan')" class="btn-action btn-emerald" style="font-size:11px; font-weight:900; padding:8px 12px;">
                                 📊 Export Excel Bulanan (${activeMonth})
                             </button>
-                            <button type="button" onclick="window.exportHtmlDanPrintPdfRekapPresensi('bulanan')" class="btn-action btn-red" style="font-size:11px; font-weight:900; padding:8px 12px;">
-                                🌐 Export HTML &amp; Print PDF Bulanan (${activeMonth})
+                            <button type="button" onclick="window.exportHtmlDanPrintPdfRekapPresensi('bulanan')" class="btn-action btn-blue" style="font-size:11px; font-weight:900; padding:8px 12px;">
+                                👁️ Pratinjau &amp; Unduh Excel / PDF (${activeMonth})
                             </button>
                         </div>
                     </div>
@@ -18178,6 +18178,91 @@
                 if (el) el.remove();
             };
 
+            // Konversi seluruh tabel pratinjau (termasuk matriks semua tanggal bulanan) ke berkas Excel (.xlsx) agar tidak terpotong
+            window.unduhFileExcelDariModalPreview = function() {
+                if (typeof XLSX === 'undefined') {
+                    return window.showModalInfo("Gagal Export Excel", "Pustaka SheetJS belum dimuat.");
+                }
+                try {
+                    const content = window._lastExportHtmlDoc || "";
+                    if (!content) {
+                        return window.showModalInfo("Data Kosong", "Tidak ada laporan yang dapat diunduh ke Excel.");
+                    }
+                    const parser = new DOMParser();
+                    const doc = parser.parseFromString(content, "text/html");
+                    const tables = Array.from(doc.querySelectorAll("table"));
+                    if (tables.length === 0) {
+                        return window.showModalInfo("Tabel Tidak Ditemukan", "Tidak ditemukan tabel data untuk diekspor ke Excel.");
+                    }
+
+                    const extractCleanCellText = (cell) => {
+                        if (!cell) return "";
+                        const clone = cell.cloneNode(true);
+                        clone.querySelectorAll("button, .no-print").forEach(el => el.remove());
+                        clone.querySelectorAll("br").forEach(br => br.replaceWith(doc.createTextNode(" | ")));
+                        const blocks = clone.querySelectorAll("div, p");
+                        blocks.forEach((blk, idx) => {
+                            if (idx > 0) blk.insertBefore(doc.createTextNode(" | "), blk.firstChild);
+                        });
+                        return (clone.textContent || "")
+                            .replace(/\s+/g, " ")
+                            .replace(/\s*\|\s*/g, " | ")
+                            .replace(/^\|\s*|\s*\|$/g, "")
+                            .trim();
+                    };
+
+                    const kopTitle = (doc.querySelector(".kop-header h2")?.textContent || "LAPORAN SIP-PKL SMK NEGERI 1 MARISA").trim();
+                    const kopSubs = Array.from(doc.querySelectorAll(".kop-header p"))
+                        .map(p => (p.textContent || "").replace(/\s+/g, " ").trim())
+                        .filter(Boolean);
+
+                    const wb = XLSX.utils.book_new();
+
+                    tables.forEach((tbl, tIdx) => {
+                        const aoa = [];
+                        if (tIdx === 0) {
+                            aoa.push([kopTitle]);
+                            kopSubs.forEach(s => aoa.push([s]));
+                            aoa.push([]);
+                        }
+
+                        const trs = Array.from(tbl.querySelectorAll("tr"));
+                        trs.forEach(tr => {
+                            const rowVals = [];
+                            Array.from(tr.children).forEach(cell => {
+                                rowVals.push(extractCleanCellText(cell));
+                            });
+                            if (rowVals.some(v => v !== "")) {
+                                aoa.push(rowVals);
+                            }
+                        });
+
+                        const ws = XLSX.utils.aoa_to_sheet(aoa);
+                        // Hitung lebar kolom otomatis agar semua tanggal & nama siswa tampil utuh di Excel
+                        const colWidths = [];
+                        aoa.forEach((r, rIdx) => {
+                            if (rIdx < (tIdx === 0 ? kopSubs.length + 2 : 0)) return;
+                            r.forEach((val, cIdx) => {
+                                const len = String(val || "").length;
+                                colWidths[cIdx] = Math.min(42, Math.max(colWidths[cIdx] || 10, len + 3));
+                            });
+                        });
+                        if (colWidths.length > 0) {
+                            ws["!cols"] = colWidths.map(w => ({ wch: w }));
+                        }
+
+                        const sheetName = tables.length > 1 ? `Laporan_${tIdx + 1}` : "Laporan_Presensi";
+                        XLSX.utils.book_append_sheet(wb, ws, sheetName.substring(0, 31));
+                    });
+
+                    const baseName = String(window._lastExportHtmlFilename || "Laporan_SIP_PKL.html")
+                        .replace(/\.html?$/i, "");
+                    XLSX.writeFile(wb, `${baseName}.xlsx`);
+                } catch (e) {
+                    window.showModalInfo("Gagal Mengunduh Excel ⚠️", "Terjadi kendala saat menyusun file Excel: " + (e?.message || ""));
+                }
+            };
+
             window.tampilkanModalExportHtmlDanPrintPdf = function(judulModal, fullHtmlDocument, fileNameHtml) {
                 window._lastExportHtmlDoc = fullHtmlDocument;
                 window._lastExportHtmlFilename = fileNameHtml || "Laporan_SIP_PKL.html";
@@ -18193,12 +18278,12 @@
                     <div style="background:#ffffff; border-radius:16px; width:100%; max-width:1040px; height:100%; margin:0 auto; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.4);">
                         <div style="background:linear-gradient(135deg, #0f52ba 0%, #0284c7 100%); color:#ffffff; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                             <div>
-                                <div style="font-size:10px; font-weight:800; color:#fde047; letter-spacing:0.5px;">PRATINJAU LAPORAN HTML &amp; PRINT PDF</div>
+                                <div style="font-size:10px; font-weight:800; color:#fde047; letter-spacing:0.5px;">PRATINJAU LAPORAN &amp; UNDUH EXCEL / PDF</div>
                                 <div style="font-size:14px; font-weight:950; margin-top:2px;">${judulModal}</div>
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-                                <button type="button" onclick="window.unduhFileHtmlLangsung()" class="btn-action btn-emerald" style="padding:8px 12px; font-size:11.5px; font-weight:900;">
-                                    💾 Unduh File HTML (.html)
+                                <button type="button" onclick="window.unduhFileExcelDariModalPreview()" class="btn-action btn-emerald" style="padding:8px 12px; font-size:11.5px; font-weight:900;">
+                                    📊 Unduh File Excel (.xlsx)
                                 </button>
                                 <button type="button" onclick="window.cetakIframeExportHtmlKePdf()" class="btn-action btn-red" style="padding:8px 12px; font-size:11.5px; font-weight:900;">
                                     🖨️ Print / Simpan PDF
@@ -28587,6 +28672,13 @@
                 });
 
                 const ws = XLSX.utils.aoa_to_sheet(sheetData);
+                ws["!cols"] = [
+                    { wch: 5 },
+                    { wch: 28 },
+                    { wch: 15 },
+                    { wch: 26 },
+                    ...matrix.activeDates.map(() => ({ wch: 20 }))
+                ];
                 const wb = XLSX.utils.book_new();
                 XLSX.utils.book_append_sheet(wb, ws, `Rekap_${targetMonth}`.substring(0, 31));
                 const suffixJur = matrix.filterKelas ? `_${matrix.filterKelas.replace(/\s+/g, '_')}` : "";
